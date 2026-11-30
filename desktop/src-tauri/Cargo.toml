@@ -1,6 +1,6 @@
 [package]
 name = "flarepass-desktop"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Native Flarepass desktop app (macOS, Windows, Pop!_OS Linux) powered by Tauri v2 + flarepass-core"
 
