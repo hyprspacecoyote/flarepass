@@ -3,10 +3,9 @@
   "version": "0.1.2",
   "private": true,
   "scripts": {
-    "deploy": "wrangler deploy",
-    "db:migrate:remote": "wrangler d1 migrations apply flarepass --remote"
+    "deploy": "wrangler d1 migrations apply VAULT_DB --remote && wrangler deploy"
   },
   "devDependencies": {
-    "wrangler": "^3.114.17"
+    "wrangler": "^4.150.0"
   }
 }

@@ -1,0 +1,2 @@
+# Deploy to Cloudflare asks for this. Any long random string; you type it once when creating your vault.
+SETUP_TOKEN=

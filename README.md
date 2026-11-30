@@ -27,11 +27,11 @@
 
 ## Step 1: Deploy Your Personal Vault Server (1 Click)
 
-1. Click the **Deploy to Cloudflare** button above (sign in to a free [Cloudflare account](https://dash.cloudflare.com/sign-up) if prompted).
-2. Cloudflare will automatically create your private D1 database, apply the schema migrations, and deploy your personal **Flarepass** Worker.
-3. In the Cloudflare Dashboard → **Workers & Pages** → **flarepass** → **Settings** → **Variables and Secrets**, add a temporary secret named `SETUP_TOKEN` (set it to any random passphrase you make up — you'll delete it right after Step 3).
-4. Copy your new Worker URL from the dashboard, e.g.:
-   `https://flarepass.<your-subdomain>.workers.dev`
+1. Click the **Deploy to Cloudflare** button above and sign in to your free [Cloudflare account](https://dash.cloudflare.com/sign-up).
+2. On the setup page, keep the D1 database it proposes and connect GitHub (Cloudflare copies Flarepass into a new repo in your account so it can redeploy).
+3. When asked for **`SETUP_TOKEN`**, enter a long random string you make up. You'll type it once in Step 3.
+4. Click **Create and deploy**. Cloudflare creates the database, applies the schema, and deploys your Worker.
+5. Copy your Worker URL from the finished page, e.g. `https://flarepass.<your-subdomain>.workers.dev`. Opening `<url>/api/meta` should show `"initialized": false`.
 
 ---
 
@@ -65,7 +65,7 @@ You can initialize your vault right inside the Browser Extension or Desktop App 
 2. Switch to the **New Vault** tab.
 3. Enter your **Worker URL**, your temporary **`SETUP_TOKEN`**, and choose a strong **Master Password** (12+ characters — **it cannot be recovered if lost**).
 4. Click **Initialize Vault**. You're now signed in!
-5. **Important:** Go back to the Cloudflare Dashboard → **flarepass** → **Settings** → **Variables and Secrets** and **delete `SETUP_TOKEN`** so nobody else can ever call `/init`.
+5. Optional: in the Cloudflare Dashboard → **flarepass** → **Settings** → **Variables and Secrets**, delete `SETUP_TOKEN`. Once a vault exists the Worker refuses to initialize again either way.
 
 ### Importing Existing Passwords & 2FA Codes
 Open **Settings → Import** in the Browser Extension or Desktop App to import:
