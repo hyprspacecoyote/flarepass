@@ -1,6 +1,6 @@
 [package]
 name = "flarepass-mcp"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Local CLI and stdio MCP server for Flarepass (macOS, Windows, Pop!_OS Linux)"
 
