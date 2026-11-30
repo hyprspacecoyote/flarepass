@@ -659,6 +659,33 @@ fn post_login(
     Ok((master, session))
 }
 
+#[derive(Serialize)]
+struct ServerProbe {
+    origin: String,
+    initialized: bool,
+    totp_required: bool,
+    setup_token_required: bool,
+}
+
+/// Asks a server whether it already has a vault, so the UI can offer Create or Unlock.
+#[tauri::command]
+async fn probe_server(server_url: String) -> Result<ServerProbe, String> {
+    let origin = normalize_server_origin(&server_url).map_err(|e| e.to_string())?;
+    let o = origin.clone();
+    let meta: VaultMetaPublic = blocking(move || {
+        let http = http_client()?;
+        send_json(http.get(format!("{o}/api/meta")), "Connect")
+    })
+    .await
+    .map_err(|_| format!("Couldn't reach a Flarepass server at {origin}"))?;
+    Ok(ServerProbe {
+        origin,
+        initialized: meta.initialized,
+        totp_required: meta.totp_required,
+        setup_token_required: meta.setup_token_required,
+    })
+}
+
 #[tauri::command]
 async fn init_vault(
     state: State<'_, AppState>,
@@ -667,10 +694,7 @@ async fn init_vault(
     password: String,
 ) -> Result<usize, String> {
     let base = normalize_server_origin(&server_url).map_err(|e| e.to_string())?;
-    let token_trimmed = setup_token.trim().to_string();
-    if token_trimmed.is_empty() {
-        return Err("Setup token is required.".into());
-    }
+    let token_trimmed = Some(setup_token.trim().to_string()).filter(|t| !t.is_empty());
     if password.chars().count() < 12 {
         return Err("Master password must be at least 12 characters.".into());
     }
@@ -682,7 +706,7 @@ async fn init_vault(
         let (keys, wrapped_vault_key) = create_vault_keys(&password, &kdf).map_err(|e| e.to_string())?;
         let res: AuthSessionResponse = send_json(
             http.post(format!("{base_clone}/api/init")).json(&InitVaultRequest {
-                setup_token: Some(token_trimmed),
+                setup_token: token_trimmed,
                 version: ENVELOPE_VERSION.to_string(),
                 kdf,
                 wrapped_vault_key,
@@ -1493,7 +1517,7 @@ fn main() {
         })
         .manage(AppState(runtime))
         .invoke_handler(tauri::generate_handler![
-            vault_status, get_settings, update_settings, init_vault, unlock, unlock_with_biometrics,
+            vault_status, get_settings, update_settings, probe_server, init_vault, unlock, unlock_with_biometrics,
             setup_pin, clear_pin, unlock_with_pin, lock_vault, sync_vault, list_items,
             get_item, list_tags, get_totp, copy_secret, generate_secret,
             get_generator_history, clear_generator_history, save_item, trash_item,

@@ -85,7 +85,10 @@ const EMPTY_CACHE: LocalEncryptedCache = {
 };
 
 export function normalizeServerOrigin(rawUrl: string): string {
-  const url = new URL(rawUrl.trim());
+  const trimmed = rawUrl.trim();
+  if (!trimmed) throw new Error("Enter your Flarepass server address");
+  // Accept a bare host ("flarepass.you.workers.dev") as well as a full URL with any path.
+  const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
   const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
   if (url.protocol !== "https:" && !(isLocal && url.protocol === "http:")) {
     throw new Error("Server URL must use HTTPS (or http://localhost for local development)");
@@ -297,7 +300,6 @@ export class ExtensionVaultStore {
     masterPassword: string,
   ): Promise<void> {
     const serverOrigin = normalizeServerOrigin(rawServerUrl);
-    if (!setupToken.trim()) throw new Error("Setup token is required.");
     if (masterPassword.length < 12) throw new Error("Master password must be at least 12 characters.");
 
     const kdf = createDefaultKdfParams();
@@ -310,7 +312,7 @@ export class ExtensionVaultStore {
 
     const api = new WorkerApiClient(serverOrigin);
     const res = await api.initVault({
-      setup_token: setupToken.trim(),
+      setup_token: setupToken.trim() || undefined,
       version: ENVELOPE_VERSION,
       kdf,
       wrapped_vault_key: wrappedVaultKey,

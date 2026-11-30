@@ -11,7 +11,10 @@ const MAX_REGEX_TARGET_CHARS: usize = 512;
 /// Validates and normalizes a Flarepass server URL to its canonical origin (`https://...`,
 /// or `http://localhost` / `http://127.0.0.1` for local dev). Rejects plaintext HTTP to remote hosts.
 pub fn normalize_server_origin(raw: &str) -> Result<String> {
-    let parsed = Url::parse(raw.trim())
+    let trimmed = raw.trim();
+    // Accept a bare host ("flarepass.you.workers.dev") as well as a full URL with any path.
+    let with_scheme = if trimmed.contains("://") { trimmed.to_string() } else { format!("https://{trimmed}") };
+    let parsed = Url::parse(&with_scheme)
         .map_err(|e| VaultError::Import(format!("invalid server URL: {e}")))?;
     let host = parsed
         .host_str()

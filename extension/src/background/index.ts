@@ -22,7 +22,8 @@ import {
 import { loadSettings, saveSettings } from "../lib/settings.js";
 import { effectiveTotpCode, generateTotpAt } from "../lib/totp.js";
 import type { ExtensionSettings, VaultItem } from "../lib/types.js";
-import { ExtensionVaultStore } from "../lib/vault.js";
+import { WorkerApiClient } from "../lib/api.js";
+import { ExtensionVaultStore, normalizeServerOrigin } from "../lib/vault.js";
 import {
   createPasskey,
   isValidRpIdForOrigin,
@@ -705,6 +706,26 @@ async function handleMessage(
       await store.setLockTimeoutMinutes(mins);
       await saveSettings({ auto_lock_minutes: mins });
       return { ok: true, lockTimeoutMinutes: store.getLockTimeoutMinutes() };
+    }
+
+    case "PROBE_SERVER": {
+      const origin = normalizeServerOrigin(String(msg.serverUrl ?? ""));
+      let meta;
+      try {
+        meta = await new WorkerApiClient(origin).getMeta();
+      } catch {
+        throw new Error(`Couldn't reach a Flarepass server at ${origin}`);
+      }
+      if (!meta || typeof meta.initialized !== "boolean") {
+        throw new Error(`${origin} isn't a Flarepass server`);
+      }
+      return {
+        ok: true,
+        origin,
+        initialized: meta.initialized,
+        totpRequired: Boolean(meta.totp_required),
+        setupTokenRequired: Boolean(meta.setup_token_required),
+      };
     }
 
     case "INIT_VAULT":

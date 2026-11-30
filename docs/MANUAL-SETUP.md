@@ -28,14 +28,14 @@ npx wrangler d1 create flarepass
 
 Wrangler will print a `database_id` UUID. Open `Flarepass/worker/wrangler.toml` and replace the `database_id` value with yours.
 
-Next, initialize the database tables, set a one-time setup password, and deploy:
+Next, initialize the database tables and deploy:
 
 ```bash
 # 3. Apply database migrations
 npm run db:migrate:remote
 
-# 4. Set a one-time setup token (make up any random string; you'll delete it right after Step 2)
-npx wrangler secret put SETUP_TOKEN
+# 4. Optional: require a setup token to create the vault
+# npx wrangler secret put SETUP_TOKEN
 
 # 5. Deploy your Worker
 npm run deploy
@@ -44,7 +44,7 @@ npm run deploy
 Wrangler will print your live vault URL, such as:
 `https://flarepass.<your-subdomain>.workers.dev`
 
-*(Want to test locally first without Cloudflare? Run `printf 'SETUP_TOKEN=dev-secret\n' > .dev.vars`, `npm run db:migrate:local`, and `npm run dev` — your local URL is `http://localhost:8787`.)*
+*(Want to test locally first without Cloudflare? Run `npm run db:migrate:local` and `npm run dev`; your local URL is `http://localhost:8787`.)*
 
 ---
 
@@ -60,14 +60,7 @@ cargo build --release --bin flarepass
   --server https://flarepass.<your-subdomain>.workers.dev
 ```
 
-It will prompt for your `SETUP_TOKEN` from Step 1 and your new master password.
-
-**Clean up your setup token** so nobody else can ever call `/init`:
-
-```bash
-cd Flarepass/worker
-npx wrangler secret delete SETUP_TOKEN
-```
+It prompts for your new master password (and the setup token, if you set one). The first vault created on a server owns it; later attempts are refused.
 
 ### Importing Existing Passwords & 2FA Codes
 

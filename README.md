@@ -25,49 +25,39 @@
 
 ---
 
-## Step 1: Deploy Your Personal Vault Server (1 Click)
+## Setup (about 5 minutes, no terminal)
 
-1. Click the **Deploy to Cloudflare** button above and sign in to your free [Cloudflare account](https://dash.cloudflare.com/sign-up).
-2. On the setup page, pick a project name (not `flarepass` if you already have a GitHub repo with that name), keep the proposed D1 database, and click **Deploy**. Cloudflare creates the database, applies the schema, and deploys your Worker.
-3. When it finishes, open **Workers & Pages → your project → Settings → Variables and Secrets → Add**, choose type **Secret**, name it `SETUP_TOKEN`, and set it to a long random string you make up (for example from `openssl rand -base64 24`). You'll type it once in Step 3.
-4. Don't use the **Variable name / value** box under *Advanced settings* on the setup page: those are build-time variables, not secrets your Worker can read.
-5. Copy your Worker URL from the finished page, e.g. `https://flarepass.<your-subdomain>.workers.dev`. Opening `<url>/api/meta` should show `"initialized": false`.
+### 1. Deploy your server
+1. Click **Deploy to Cloudflare** above and sign in (or create a free [Cloudflare account](https://dash.cloudflare.com/sign-up)).
+2. Give the project any name, leave every other setting as it is, and click **Deploy**.
+3. When it finishes, copy the address it shows, like `flarepass.you.workers.dev`.
 
----
+### 2. Install Flarepass
+From the [latest release](https://github.com/hyprspacecoyote/flarepass/releases/latest):
+- **Firefox / Zen:** open `flarepass-firefox.xpi` and click **Add**.
+- **Chrome / Brave / Arc / Edge:** unzip `flarepass-chrome.zip` into a folder you'll keep (not Downloads). Open `chrome://extensions` (`brave://extensions` in Brave), turn on **Developer mode**, click **Load unpacked**, and choose that folder. Pin Flarepass from the puzzle-piece menu.
+- **Desktop app (optional):** `Flarepass_*.dmg` (Mac), `.msi` (Windows), `.deb` / `.AppImage` (Linux).
 
-## Step 2: Download & Install Flarepass
+### 3. Create your vault
+1. Click the Flarepass icon, paste your server address, and click **Continue**.
+2. Choose a master password (12+ characters) and click **Create Vault**. **Nobody can recover it if you forget it.**
 
-Grab the prebuilt files from the [**Latest Release**](https://github.com/hyprspacecoyote/flarepass/releases/latest) (no Node.js or Rust needed):
+Do this right after deploying: the first vault created on a server owns it.
 
-### Browser Extension
-- **Chrome / Brave / Arc / Edge:**
-  1. Download and unzip `flarepass-chrome.zip`
-  2. Open `chrome://extensions`, toggle **Developer mode** on (top right)
-  3. Click **Load unpacked** and select the unzipped folder
-  4. Keep that folder where it is: Chrome loads the extension from it on every launch. To update, unzip the new release over the same folder and click ↻ on `chrome://extensions`. The extension ID is always `bcamdhniogeiamcgeedjehllgaooipeb`.
-- **Firefox / Zen:**
-  1. Open `flarepass-firefox.xpi` from Releases in Firefox or Zen and click **Add** (it's signed by Mozilla, so it stays installed)
-  2. Open `about:addons` → **Flarepass** → **Permissions** → turn on **"Access your data for all websites"**
+<details>
+<summary>Optional: lock vault creation with a setup token</summary>
 
-### Desktop App (Optional)
-Download and open the installer for your OS from Releases:
-- **macOS:** `Flarepass_*.dmg`
-- **Windows:** `Flarepass_*.msi` or `.exe`
-- **Linux (Pop!_OS / Ubuntu):** `Flarepass_*.deb` or `.AppImage`
+In Cloudflare, open **Workers & Pages → your project → Settings → Variables and Secrets**, add a **Secret** named `SETUP_TOKEN`, and Flarepass will ask for it when creating the vault. Without it, someone who found your server address before you created your vault could claim it first. They'd get an empty server, never your data, and you'd redeploy.
+</details>
 
----
+<details>
+<summary>Updating the Chrome extension, Firefox permissions</summary>
 
-## Step 3: Create Your Vault
+- **Chrome:** unzip the new release over the same folder and click ↻ on `chrome://extensions`. The extension ID is always `bcamdhniogeiamcgeedjehllgaooipeb`.
+- **Firefox:** if autofill doesn't work, open `about:addons` → **Flarepass** → **Permissions** and turn on **Access your data for all websites**.
+</details>
 
-You can initialize your vault right inside the Browser Extension or Desktop App — no terminal needed:
-
-1. Click the **Flarepass** shield icon in your browser toolbar (or open the Desktop app).
-2. Switch to the **New Vault** tab.
-3. Enter your **Worker URL**, your temporary **`SETUP_TOKEN`**, and choose a strong **Master Password** (12+ characters — **it cannot be recovered if lost**).
-4. Click **Initialize Vault**. You're now signed in!
-5. Optional: in the Cloudflare Dashboard → **flarepass** → **Settings** → **Variables and Secrets**, delete `SETUP_TOKEN`. Once a vault exists the Worker refuses to initialize again either way.
-
-### Importing Existing Passwords & 2FA Codes
+### Import your passwords and 2FA codes
 Open **Settings → Import** in the Browser Extension or Desktop App to import:
 - **Bitwarden** (Export Vault → unencrypted `.json`)
 - **1Password** (`.1pux`)

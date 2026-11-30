@@ -393,3 +393,7 @@ body {
   border-color: var(--danger);
   color: var(--danger);
 }
+
+[hidden] {
+  display: none !important;
+}

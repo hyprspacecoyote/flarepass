@@ -217,7 +217,12 @@ async function init() {
   currentTabUrl = tab?.url ?? "";
   currentTabId = tab?.id ?? null;
   const status = await sendBg<{ ok: boolean; unlocked: boolean; serverUrl: string; hasPin: boolean; pendingCount?: number; settings: ExtensionSettings }>({ type: "STATUS" });
-  if (status.serverUrl) $<HTMLInputElement>("input-server").value = status.serverUrl;
+  if (status.serverUrl) {
+    $<HTMLInputElement>("input-server").value = status.serverUrl;
+    setAuthMode("unlock");
+    // Refresh whether this vault needs a 2FA code; stay on unlock if the server is unreachable.
+    if (!status.unlocked) void probeServer().catch(() => {});
+  }
   if (status.settings) hydrateSettingsForm(status.settings);
   $("btn-sync").textContent = status.pendingCount ? `Sync (${status.pendingCount})` : "Sync";
   if (status.unlocked) { showTab("vault"); await refreshItems(); }
@@ -263,48 +268,79 @@ async function attemptUnlock(msg: Record<string, unknown>, fallbackErr: string, 
   }
 }
 
-let authMode: "unlock" | "init" = "unlock";
-function setAuthMode(mode: "unlock" | "init") {
-  authMode = mode;
-  $("mode-unlock").classList.toggle("active", mode === "unlock");
-  $("mode-init").classList.toggle("active", mode === "init");
-  $("field-setup-token").hidden = mode !== "init";
-  $("field-confirm-password").hidden = mode !== "init";
-  $("field-totp").hidden = mode === "init";
-  $<HTMLButtonElement>("btn-unlock").textContent = mode === "init" ? "Initialize Vault" : "Unlock Vault";
-  unlockError.hidden = true;
+// Connect flow: enter the server, then Flarepass asks it whether to create or unlock a vault.
+type AuthMode = "connect" | "unlock" | "init";
+let authMode: AuthMode = "connect";
+let totpRequired = false;
+const serverInput = $<HTMLInputElement>("input-server");
+const pwInput = $<HTMLInputElement>("input-password");
+const confirmInput = $<HTMLInputElement>("input-password-confirm");
+const tokenInput = $<HTMLInputElement>("input-setup-token");
+const totpInput = $<HTMLInputElement>("input-totp");
+const authBtn = $<HTMLButtonElement>("btn-unlock");
+const AUTH_LABEL: Record<AuthMode, string> = { connect: "Continue", unlock: "Unlock", init: "Create Vault" };
+
+function showAuthError(message: string) {
+  unlockError.textContent = message;
+  unlockError.hidden = false;
 }
-$("mode-unlock").onclick = () => setAuthMode("unlock");
-$("mode-init").onclick = () => setAuthMode("init");
+
+function setAuthMode(mode: AuthMode, opts: { setupToken?: boolean } = {}) {
+  authMode = mode;
+  $("field-password").hidden = mode === "connect";
+  pwInput.required = mode !== "connect";
+  $("label-password").textContent = mode === "init" ? "New Master Password" : "Master Password";
+  pwInput.autocomplete = mode === "init" ? "new-password" : "current-password";
+  $("field-confirm-password").hidden = mode !== "init";
+  $("field-setup-token").hidden = !(mode === "init" && opts.setupToken);
+  $("field-totp").hidden = !(mode === "unlock" && totpRequired);
+  authBtn.textContent = AUTH_LABEL[mode];
+  unlockError.hidden = true;
+  if (mode !== "connect") pwInput.focus();
+}
+
+// Editing the server address goes back to the connect step.
+serverInput.oninput = () => { if (authMode !== "connect") setAuthMode("connect"); };
+
+async function probeServer(): Promise<void> {
+  const res = await sendBg<{ ok: boolean; error?: string; origin?: string; initialized?: boolean; totpRequired?: boolean; setupTokenRequired?: boolean }>({
+    type: "PROBE_SERVER", serverUrl: serverInput.value,
+  });
+  if (!res.ok) throw new Error(res.error || "Couldn't reach that server");
+  serverInput.value = res.origin ?? serverInput.value;
+  totpRequired = Boolean(res.totpRequired);
+  setAuthMode(res.initialized ? "unlock" : "init", { setupToken: res.setupTokenRequired });
+}
 
 $<HTMLFormElement>("unlock-form").onsubmit = async (e) => {
   e.preventDefault();
-  const btn = $<HTMLButtonElement>("btn-unlock");
-  const pwInput = $<HTMLInputElement>("input-password");
-  const confirmInput = $<HTMLInputElement>("input-password-confirm");
-  const tokenInput = $<HTMLInputElement>("input-setup-token");
-  if (authMode === "init") {
-    if (pwInput.value !== confirmInput.value) {
-      unlockError.textContent = "Master passwords do not match.";
-      unlockError.hidden = false;
-      return;
+  unlockError.hidden = true;
+  authBtn.disabled = true;
+  try {
+    if (authMode === "connect") {
+      authBtn.textContent = "Connecting…";
+      await probeServer();
+    } else if (authMode === "init") {
+      if (pwInput.value.length < 12) return showAuthError("Use at least 12 characters.");
+      if (pwInput.value !== confirmInput.value) return showAuthError("Passwords don't match.");
+      authBtn.textContent = "Creating…";
+      await attemptUnlock({
+        type: "INIT_VAULT", serverUrl: serverInput.value,
+        setupToken: tokenInput.value.trim(), masterPassword: pwInput.value,
+      }, "Couldn't create the vault", () => { pwInput.value = ""; confirmInput.value = ""; tokenInput.value = ""; });
+    } else {
+      authBtn.textContent = "Unlocking…";
+      await attemptUnlock({
+        type: "UNLOCK", serverUrl: serverInput.value,
+        masterPassword: pwInput.value, totpCode: totpInput.value.trim() || undefined,
+      }, "Unlock failed", () => { pwInput.value = ""; totpInput.value = ""; });
     }
-    btn.disabled = true; btn.textContent = "Initializing…";
-    await attemptUnlock({
-      type: "INIT_VAULT",
-      serverUrl: $<HTMLInputElement>("input-server").value.trim(),
-      setupToken: tokenInput.value.trim(),
-      masterPassword: pwInput.value,
-    }, "Initialization failed", () => { pwInput.value = ""; confirmInput.value = ""; tokenInput.value = ""; });
-    btn.disabled = false; btn.textContent = "Initialize Vault";
-    return;
+  } catch (err) {
+    showAuthError(err instanceof Error ? err.message : String(err));
+  } finally {
+    authBtn.disabled = false;
+    if (authBtn.textContent?.endsWith("…")) authBtn.textContent = AUTH_LABEL[authMode];
   }
-  btn.disabled = true; btn.textContent = "Unlocking…";
-  await attemptUnlock({
-    type: "UNLOCK", serverUrl: $<HTMLInputElement>("input-server").value.trim(),
-    masterPassword: pwInput.value, totpCode: $<HTMLInputElement>("input-totp").value.trim() || undefined,
-  }, "Unlock failed", () => { pwInput.value = ""; });
-  btn.disabled = false; btn.textContent = "Unlock Vault";
 };
 $("btn-bio-unlock").onclick = () => void attemptUnlock({ type: "UNLOCK_WITH_BIOMETRICS" }, "Biometric unlock failed");
 $("btn-pin-unlock").onclick = () => {

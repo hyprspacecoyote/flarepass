@@ -296,4 +296,41 @@ describe("worker security & adversarial boundaries", () => {
       sqlite.close();
     }
   });
+
+  it("init: first claim wins without SETUP_TOKEN; when SETUP_TOKEN is set it is required", async () => {
+    const initBody = (setup_token?: string) =>
+      JSON.stringify({
+        setup_token,
+        version: "vw-v1",
+        kdf: { algorithm: "argon2id", memory_kib: 65_536, iterations: 3, parallelism: 1, salt_b64: randomBytesB64(32) },
+        wrapped_vault_key: { version: "vw-v1", nonce_b64: randomBytesB64(12), ciphertext_b64: randomBytesB64(48) },
+        auth_key_b64: randomBytesB64(32),
+      });
+    const post = (env: Parameters<typeof worker.fetch>[1], body: string) =>
+      worker.fetch(new Request("https://vault.example/api/init", { method: "POST", headers: { "Content-Type": "application/json" }, body }), env);
+    const meta = async (env: Parameters<typeof worker.fetch>[1]) =>
+      (await (await worker.fetch(new Request("https://vault.example/api/meta"), env)).json()) as Record<string, unknown>;
+
+    const open = createTestEnv({ SETUP_TOKEN: undefined });
+    try {
+      expect(await meta(open.env)).toMatchObject({ initialized: false, setup_token_required: false });
+      expect((await post(open.env, initBody())).status).toBe(201);
+      // The server is claimed: a second init (with or without any token) is refused.
+      expect((await post(open.env, initBody())).status).toBe(409);
+      expect((await post(open.env, initBody("anything"))).status).toBe(409);
+      expect(await meta(open.env)).toMatchObject({ initialized: true });
+    } finally {
+      open.sqlite.close();
+    }
+
+    const guarded = createTestEnv({ SETUP_TOKEN: "setup-token-guarded-123" });
+    try {
+      expect(await meta(guarded.env)).toMatchObject({ initialized: false, setup_token_required: true });
+      expect((await post(guarded.env, initBody())).status).toBe(403);
+      expect((await post(guarded.env, initBody("wrong-token"))).status).toBe(403);
+      expect((await post(guarded.env, initBody("setup-token-guarded-123"))).status).toBe(201);
+    } finally {
+      guarded.sqlite.close();
+    }
+  });
 });

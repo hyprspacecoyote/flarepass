@@ -35,32 +35,28 @@
         </div>
         <hr class="divider" />
       </div>
-      <div class="row" style="margin-bottom:8px">
-        <button id="mode-unlock" class="btn-secondary active" type="button" style="flex:1">Unlock</button>
-        <button id="mode-init" class="btn-secondary" type="button" style="flex:1">New Vault</button>
-      </div>
       <form id="unlock-form" class="stack">
         <label class="field">
-          <span>Worker URL</span>
-          <input id="input-server" type="url" placeholder="https://flarepass.yourname.workers.dev" required />
+          <span>Server</span>
+          <input id="input-server" type="text" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="flarepass.you.workers.dev" required />
         </label>
         <label class="field" id="field-setup-token" hidden>
           <span>Setup Token</span>
-          <input id="input-setup-token" type="password" placeholder="SETUP_TOKEN from Cloudflare" />
+          <input id="input-setup-token" type="password" />
         </label>
-        <label class="field">
-          <span>Master Password</span>
-          <input id="input-password" type="password" autocomplete="current-password" required />
+        <label class="field" id="field-password" hidden>
+          <span id="label-password">Master Password</span>
+          <input id="input-password" type="password" autocomplete="current-password" />
         </label>
         <label class="field" id="field-confirm-password" hidden>
           <span>Confirm Master Password</span>
           <input id="input-password-confirm" type="password" autocomplete="new-password" />
         </label>
-        <label class="field" id="field-totp">
-          <span>2FA Code (if enabled)</span>
+        <label class="field" id="field-totp" hidden>
+          <span>2FA Code</span>
           <input id="input-totp" type="text" inputmode="numeric" maxlength="6" placeholder="000000" />
         </label>
-        <button type="submit" class="btn-primary" id="btn-unlock">Unlock Vault</button>
+        <button type="submit" class="btn-primary" id="btn-unlock">Continue</button>
         <p id="unlock-error" class="error-text" hidden></p>
       </form>
     </main>

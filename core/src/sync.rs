@@ -16,6 +16,9 @@ pub struct VaultMetaPublic {
     pub version: String,
     pub kdf: Option<KdfParams>,
     pub totp_required: bool,
+    /// True when the Worker has the optional SETUP_TOKEN secret, so /api/init needs it.
+    #[serde(default)]
+    pub setup_token_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

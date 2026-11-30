@@ -82,6 +82,7 @@ export async function handleGetMeta(env: Env): Promise<Response> {
       version: ENVELOPE_VERSION,
       kdf: null,
       totp_required: false,
+      setup_token_required: Boolean(env.SETUP_TOKEN),
     });
   }
   return jsonResponse({
@@ -92,12 +93,15 @@ export async function handleGetMeta(env: Env): Promise<Response> {
   });
 }
 
-/** POST /api/init — one-time singleton vault setup. Requires SETUP_TOKEN secret to be configured. */
+/**
+ * POST /api/init — one-time singleton vault setup.
+ *
+ * The first successful init claims the Worker; every later call gets 409. When the optional
+ * SETUP_TOKEN secret is set, init also requires it. Without it, the worst a stranger who finds the
+ * URL first can do is claim an empty server (denial of service): vault data is encrypted on the
+ * client with the owner's master password, so nothing of the owner's is exposed.
+ */
 export async function handleInit(request: Request, env: Env): Promise<Response> {
-  if (!env.SETUP_TOKEN) {
-    return errorResponse("SETUP_TOKEN secret is not configured on this worker", 503, "setup_disabled");
-  }
-
   const existing = await getVaultMeta(env);
   if (existing) {
     return errorResponse("Vault is already initialized", 409, "already_initialized");
@@ -106,7 +110,7 @@ export async function handleInit(request: Request, env: Env): Promise<Response> 
   const body = await readJsonObject<InitVaultRequest>(request);
   if (body instanceof Response) return body;
 
-  if (!(await constantTimeEqualHashed(body.setup_token ?? "", env.SETUP_TOKEN))) {
+  if (env.SETUP_TOKEN && !(await constantTimeEqualHashed(body.setup_token ?? "", env.SETUP_TOKEN))) {
     return errorResponse("Invalid setup token", 403, "invalid_setup_token");
   }
 

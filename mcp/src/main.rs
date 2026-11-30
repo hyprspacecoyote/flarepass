@@ -161,20 +161,31 @@ fn main() -> Result<()> {
             setup_token,
             password,
         } => {
+            let server_origin = normalize_server_origin(&server)?;
+            let meta = WorkerClient::new(&server_origin, None).get_meta()?;
+            if meta.initialized {
+                return Err(anyhow!("{server_origin} already has a vault. Use `flarepass login --server {server_origin}`."));
+            }
             let setup_token = match setup_token {
-                Some(t) => t,
-                None => rpassword::prompt_password("Setup token: ")?,
+                Some(t) => Some(t),
+                None if meta.setup_token_required => Some(rpassword::prompt_password("Setup token: ")?),
+                None => None,
             };
             let password = match password {
                 Some(p) => p,
-                None => rpassword::prompt_password("Master password: ")?,
+                None => {
+                    let p = rpassword::prompt_password("New master password: ")?;
+                    if rpassword::prompt_password("Confirm master password: ")? != p {
+                        return Err(anyhow!("Passwords don't match"));
+                    }
+                    p
+                }
             };
-            let server_origin = normalize_server_origin(&server)?;
             let kdf = KdfParams::default_secure()?;
             let (keys, wrapped_vault_key) = create_vault_keys(&password, &kdf)?;
             let client = WorkerClient::new(&server_origin, None);
             let res = client.init_vault(&InitVaultRequest {
-                setup_token: Some(setup_token),
+                setup_token,
                 version: ENVELOPE_VERSION.to_string(),
                 kdf,
                 wrapped_vault_key,

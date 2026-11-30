@@ -807,43 +807,73 @@ async function runUnlock(fn: () => Promise<void>, purgeTrash = false) {
   }
 }
 
-let authMode: "unlock" | "init" = "unlock";
-function setAuthMode(mode: "unlock" | "init") {
-  authMode = mode;
-  $("mode-unlock").classList.toggle("active", mode === "unlock");
-  $("mode-init").classList.toggle("active", mode === "init");
-  $("field-setup-token").hidden = mode !== "init";
-  $("field-confirm-password").hidden = mode !== "init";
-  $("field-totp").hidden = mode === "init";
-  $("btn-unlock-submit").textContent = mode === "init" ? "Initialize Vault" : "Unlock Vault";
-  unlockError.hidden = true;
-}
-$("mode-unlock").onclick = () => setAuthMode("unlock");
-$("mode-init").onclick = () => setAuthMode("init");
+// Connect flow: enter the server, then Flarepass asks it whether to create or unlock a vault.
+type AuthMode = "connect" | "unlock" | "init";
+let authMode: AuthMode = "connect";
+let totpRequired = false;
+const authBtn = $<HTMLButtonElement>("btn-unlock-submit");
+const AUTH_LABEL: Record<AuthMode, string> = { connect: "Continue", unlock: "Unlock", init: "Create Vault" };
 
-$<HTMLFormElement>("unlock-form").onsubmit = (e) => {
-  e.preventDefault();
+function setAuthMode(mode: AuthMode, setupToken = false) {
+  authMode = mode;
   const pw = $<HTMLInputElement>("unlock-password");
-  if (authMode === "init") {
-    const confirmPw = $<HTMLInputElement>("unlock-password-confirm");
-    const setupToken = $<HTMLInputElement>("unlock-setup-token");
-    if (pw.value !== confirmPw.value) {
-      unlockError.textContent = "Master passwords do not match.";
-      unlockError.hidden = false;
-      return;
+  $("field-password").hidden = mode === "connect";
+  pw.required = mode !== "connect";
+  $("label-password").textContent = mode === "init" ? "New Master Password" : "Master Password";
+  $("field-confirm-password").hidden = mode !== "init";
+  $("field-setup-token").hidden = !(mode === "init" && setupToken);
+  $("field-totp").hidden = !(mode === "unlock" && totpRequired);
+  authBtn.textContent = AUTH_LABEL[mode];
+  unlockError.hidden = true;
+  if (mode !== "connect") pw.focus();
+}
+
+unlockServer.oninput = () => { if (authMode !== "connect") setAuthMode("connect"); };
+
+async function probeServer(): Promise<void> {
+  const res = await invoke<{ origin: string; initialized: boolean; totp_required: boolean; setup_token_required: boolean }>(
+    "probe_server", { serverUrl: unlockServer.value },
+  );
+  unlockServer.value = res.origin;
+  totpRequired = res.totp_required;
+  setAuthMode(res.initialized ? "unlock" : "init", res.setup_token_required);
+}
+
+$<HTMLFormElement>("unlock-form").onsubmit = async (e) => {
+  e.preventDefault();
+  unlockError.hidden = true;
+  const pw = $<HTMLInputElement>("unlock-password");
+  authBtn.disabled = true;
+  try {
+    if (authMode === "connect") {
+      authBtn.textContent = "Connecting…";
+      await probeServer().catch((err) => { unlockError.textContent = String(err); unlockError.hidden = false; });
+    } else if (authMode === "init") {
+      const confirmPw = $<HTMLInputElement>("unlock-password-confirm");
+      const setupToken = $<HTMLInputElement>("unlock-setup-token");
+      if (pw.value.length < 12 || pw.value !== confirmPw.value) {
+        unlockError.textContent = pw.value.length < 12 ? "Use at least 12 characters." : "Passwords don't match.";
+        unlockError.hidden = false;
+        return;
+      }
+      authBtn.textContent = "Creating…";
+      await runUnlock(async () => {
+        await invoke("init_vault", { serverUrl: unlockServer.value, setupToken: setupToken.value.trim(), password: pw.value });
+        pw.value = "";
+        confirmPw.value = "";
+        setupToken.value = "";
+      }, false);
+    } else {
+      authBtn.textContent = "Unlocking…";
+      await runUnlock(async () => {
+        await invoke("unlock", { serverUrl: unlockServer.value, password: pw.value, totpCode: $<HTMLInputElement>("unlock-totp").value.trim() || null });
+        pw.value = "";
+      }, true);
     }
-    void runUnlock(async () => {
-      await invoke("init_vault", { serverUrl: unlockServer.value.trim(), setupToken: setupToken.value.trim(), password: pw.value });
-      pw.value = "";
-      confirmPw.value = "";
-      setupToken.value = "";
-    }, false);
-    return;
+  } finally {
+    authBtn.disabled = false;
+    authBtn.textContent = AUTH_LABEL[authMode];
   }
-  void runUnlock(async () => {
-    await invoke("unlock", { serverUrl: unlockServer.value.trim(), password: pw.value, totpCode: $<HTMLInputElement>("unlock-totp").value.trim() || null });
-    pw.value = "";
-  }, true);
 };
 $("btn-bio-unlock").onclick = () => void runUnlock(() => invoke("unlock_with_biometrics"));
 $("btn-pin-unlock").onclick = () => {
@@ -854,7 +884,11 @@ $("btn-pin-unlock").onclick = () => {
 async function boot() {
   const status = await invoke<{ unlocked: boolean; server_url: string; has_pin: boolean; settings: DesktopSettings }>("vault_status");
   currentSettings = status.settings;
-  if (status.server_url) unlockServer.value = status.server_url;
+  if (status.server_url) {
+    unlockServer.value = status.server_url;
+    setAuthMode("unlock");
+    if (!status.unlocked) void probeServer().catch(() => {});
+  }
   const showBio = status.settings.biometric_unlock_enabled;
   $("quick-unlock-box").hidden = !showBio && !status.has_pin;
   $("btn-bio-unlock").hidden = !showBio;

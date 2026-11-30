@@ -1,6 +1,6 @@
 export interface Env {
   VAULT_DB: D1Database;
-  /** One-time secret required by POST /api/init (`wrangler secret put SETUP_TOKEN`). */
+  /** Optional secret; when set, POST /api/init requires it (`wrangler secret put SETUP_TOKEN`). */
   SETUP_TOKEN?: string;
   /** Optional comma-separated allowed CORS origins (defaults to `*` for extension/local clients). */
   ALLOWED_ORIGINS?: string;

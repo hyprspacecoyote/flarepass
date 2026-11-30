@@ -170,6 +170,7 @@ export interface VaultMetaPublic {
   version: string;
   kdf: KdfParams | null;
   totp_required: boolean;
+  setup_token_required?: boolean;
 }
 
 export interface VaultMetadata {

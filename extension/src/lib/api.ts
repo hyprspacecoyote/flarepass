@@ -49,7 +49,7 @@ export class WorkerApiClient {
 
   getMeta = () => this.req<VaultMetaPublic>("/api/meta");
   initVault = (payload: {
-    setup_token: string;
+    setup_token?: string;
     version: string;
     kdf: KdfParams;
     wrapped_vault_key: WrappedVaultKey;
