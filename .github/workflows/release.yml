@@ -30,7 +30,7 @@ jobs:
           (cd dist/firefox && zip -qr ../../../release-assets/flarepass-firefox.zip .)
       # Mozilla signs each version once: bump "version" in extension/manifests/*.json before tagging.
       - name: Sign Firefox/Zen extension (unlisted, addons.mozilla.org)
-        if: env.AMO_JWT_ISSUER != ''
+        if: env.AMO_JWT_ISSUER != '' && startsWith(github.ref, 'refs/tags/v')
         run: |
           cd extension
           npx --yes web-ext@10.8.0 sign --source-dir dist/firefox --channel unlisted \
