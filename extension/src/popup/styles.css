@@ -623,11 +623,123 @@ label.set-row {
   margin-bottom: 8px;
 }
 
+/* Icon buttons */
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  position: relative;
+}
+
+.icon-btn svg,
+.icon-chip svg {
+  display: block;
+}
+
+.icon-btn.spinning svg {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Pending offline edits waiting to sync */
+.icon-btn[data-count]:not([data-count=""])::after {
+  content: attr(data-count);
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
+}
+
+.icon-chip {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+.icon-chip:hover {
+  background: var(--active-bg);
+  color: var(--text);
+}
+
+.icon-chip:active {
+  transform: scale(0.92);
+}
+
+.icon-chip.primary {
+  color: var(--accent);
+}
+
+.icon-chip.primary:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.icon-chip.danger:hover {
+  color: var(--danger);
+}
+
+.icon-chip.ok {
+  color: #2ea043;
+}
+
+.icon-chip:focus-visible,
+.icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Secondary row actions appear on hover or keyboard focus; Fill stays visible. */
+.item-card .icon-chip:not(.primary) {
+  opacity: 0;
+}
+
+.item-card:hover .icon-chip,
+.item-card:focus-within .icon-chip,
+.icon-chip.ok {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .item-card .icon-chip:not(.primary) {
+    opacity: 1;
+  }
+}
+
+.item-actions {
+  gap: 1px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .switch,
   .switch::before,
-  .disclosure > summary::after {
+  .disclosure > summary::after,
+  .icon-chip {
     transition: none;
+  }
+  .icon-btn.spinning svg {
+    animation: none;
   }
 }
 

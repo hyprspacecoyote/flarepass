@@ -35,7 +35,9 @@ export async function saveSettings(patch: Partial<ExtensionSettings>): Promise<E
   const next: ExtensionSettings = {
     ...cur,
     ...patch,
-    auto_lock_minutes: clamp(patch.auto_lock_minutes ?? cur.auto_lock_minutes, 1440),
+    // -1 = never lock (kept across browser restarts), 0 = when the browser closes.
+    auto_lock_minutes:
+      (patch.auto_lock_minutes ?? cur.auto_lock_minutes) === -1 ? -1 : clamp(patch.auto_lock_minutes ?? cur.auto_lock_minutes, 1440),
     clipboard_clear_seconds: clamp(patch.clipboard_clear_seconds ?? cur.clipboard_clear_seconds, 300),
     totp_rollover_seconds: clamp(patch.totp_rollover_seconds ?? cur.totp_rollover_seconds, 15),
     trash_retention_days: clamp(patch.trash_retention_days ?? cur.trash_retention_days, 365),

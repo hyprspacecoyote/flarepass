@@ -47,6 +47,14 @@ export async function requireSession(request: Request, env: Env): Promise<string
     return errorResponse("Session expired or invalid", 401, "unauthorized");
   }
 
+  // Sessions in active use renew themselves, so a device that stays unlocked keeps syncing.
+  // Revoking a device still deletes its row immediately.
+  if (row.expires_at - now < SESSION_TTL_SECONDS / 2) {
+    await env.VAULT_DB.prepare("UPDATE sessions SET expires_at = ?1 WHERE token_hash_b64 = ?2")
+      .bind(now + SESSION_TTL_SECONDS, tokenHash)
+      .run();
+  }
+
   return tokenHash;
 }
 

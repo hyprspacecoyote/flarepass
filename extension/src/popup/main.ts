@@ -1,3 +1,4 @@
+import { flashCheck, setIcon, type IconName } from "./icons.js";
 import type { ExtensionSettings, GeneratorHistoryEntry } from "../lib/types.js";
 
 interface ItemSummary {
@@ -16,6 +17,13 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
 const chip = (text: string, onclick: (b: HTMLButtonElement) => void, cls = "chip-btn", title = "") => {
   const b = el("button", cls, text);
   if (title) b.title = title;
+  b.onclick = () => onclick(b);
+  return b;
+};
+const iconChip = (icon: IconName, label: string, onclick: (b: HTMLButtonElement) => void, cls = "icon-chip") => {
+  const b = el("button", cls);
+  b.type = "button";
+  setIcon(b, icon, label);
   b.onclick = () => onclick(b);
   return b;
 };
@@ -70,7 +78,7 @@ function renderItemCard(item: ItemSummary, fillMode: "match" | "force" | "none")
   const actions: Node[] = [];
   if (fillMode !== "none" && currentTabId !== null && currentTabUrl) {
     const isForce = fillMode === "force";
-    actions.push(chip(isForce ? "Fill ↗" : "Fill", async () => {
+    actions.push(iconChip("fill", isForce ? "Fill anyway (this site doesn't match)" : "Fill", async () => {
       const res = await sendBg<{ ok: boolean; totpCopied?: boolean; totpRolledOver?: boolean; error?: string }>({
         type: "FILL_ITEM",
         id: item.id,
@@ -81,21 +89,21 @@ function renderItemCard(item: ItemSummary, fillMode: "match" | "force" | "none")
       if (!res.ok) return showVaultToast(res.error || "Fill failed");
       if (res.totpCopied) showVaultToast(res.totpRolledOver ? "Filled + next TOTP copied" : "Filled + TOTP copied");
       else window.close();
-    }, isForce ? "chip-btn" : "chip-btn fill", isForce ? "Domain doesn't match — click to fill anyway" : undefined));
+    }, isForce ? "icon-chip" : "icon-chip primary"));
   }
   if (item.has_totp) {
-    actions.push(chip("2FA", async (b) => {
+    actions.push(iconChip("code", "Copy 2FA code", async (b) => {
       const r = await sendBg<{ ok: boolean; effective_code?: string; rolled_over?: boolean }>({ type: "GET_TOTP", id: item.id });
-      if (r.ok && r.effective_code) { await copyBg(r.effective_code); flash(b, r.rolled_over ? "Next!" : "OK", 1200); }
+      if (r.ok && r.effective_code) { await copyBg(r.effective_code); flashCheck(b, 1200); }
     }));
   }
   if (item.has_password) {
-    actions.push(chip("PW", async (b) => {
+    actions.push(iconChip("key", "Copy password", async (b) => {
       const r = await sendBg<{ ok: boolean; password?: string }>({ type: "GET_ITEM_SECRET", id: item.id });
-      if (r.ok && r.password) { await copyBg(r.password); flash(b, "OK"); }
+      if (r.ok && r.password) { await copyBg(r.password); flashCheck(b); }
     }));
   }
-  actions.push(chip("×", async () => { await sendBg({ type: "TRASH_ITEM", id: item.id }); await refreshItems(); }, "chip-btn", "Move to Trash"));
+  actions.push(iconChip("trash", "Move to trash", async () => { await sendBg({ type: "TRASH_ITEM", id: item.id }); await refreshItems(); }, "icon-chip quiet danger"));
   return makeCard(item.title + (item.passkey_count > 0 ? " · PK" : ""), item.username || item.domains[0] || item.type, actions, item.preferred_for_domain);
 }
 
@@ -126,7 +134,7 @@ async function refreshItems() {
 
 function renderGenHistory(history: GeneratorHistoryEntry[]) {
   $("gen-history").replaceChildren(
-    ...history.slice(0, 10).map((e) => makeCard("", e.value, [chip("Copy", async (b) => { await copyBg(e.value); flash(b, "OK", 900); })])),
+    ...history.slice(0, 10).map((e) => makeCard("", e.value, [iconChip("copy", "Copy", async (b) => { await copyBg(e.value); flashCheck(b, 900); })])),
   );
 }
 
@@ -164,8 +172,8 @@ async function refreshTrash() {
   if (!res.ok || !res.results.length) return list.replaceChildren(el("p", "item-sub", "Trash is empty."));
   list.replaceChildren(
     ...res.results.map((i) => makeCard(i.title, i.username || i.domains[0] || "Trashed", [
-      chip("Restore", async () => { await sendBg({ type: "RESTORE_ITEM", id: i.id }); await refreshTrash(); }, "chip-btn fill"),
-      chip("Purge", async () => { await sendBg({ type: "DELETE_ITEM", id: i.id }); await refreshTrash(); }),
+      iconChip("restore", "Restore", async () => { await sendBg({ type: "RESTORE_ITEM", id: i.id }); await refreshTrash(); }, "icon-chip primary"),
+      iconChip("trash", "Delete forever", async () => { await sendBg({ type: "DELETE_ITEM", id: i.id }); await refreshTrash(); }, "icon-chip quiet danger"),
     ])),
   );
 }
@@ -185,7 +193,7 @@ function hydrateSettingsForm(s: ExtensionSettings) {
   $<HTMLInputElement>("chk-bio-unlock").checked = s.biometric_unlock_enabled;
   $("list-never").replaceChildren(
     ...s.never_fill_domains.map((d) =>
-      makeCard("", d, [chip("×", () => void updateSetting({ never_fill_domains: (currentSettings?.never_fill_domains ?? []).filter((x) => x !== d) }))]),
+      makeCard("", d, [iconChip("x", "Remove", () => void updateSetting({ never_fill_domains: (currentSettings?.never_fill_domains ?? []).filter((x) => x !== d) }))]),
     ),
   );
 }
@@ -224,7 +232,7 @@ async function init() {
     if (!status.unlocked) void probeServer().catch(() => {});
   }
   if (status.settings) hydrateSettingsForm(status.settings);
-  $("btn-sync").textContent = status.pendingCount ? `Sync (${status.pendingCount})` : "Sync";
+  $("btn-sync").dataset.count = status.pendingCount ? String(status.pendingCount) : "";
   if (status.unlocked) { showTab("vault"); await refreshItems(); }
   else {
     showTab("unlock");
@@ -352,8 +360,9 @@ $("btn-pin-unlock").onclick = () => {
 // Topbar, Vault & Lazy QR scan
 $<HTMLInputElement>("input-search").oninput = () => void refreshItems();
 $("btn-sync").onclick = async () => {
-  const b = $("btn-sync"); b.textContent = "…";
-  await sendBg({ type: "SYNC" }); b.textContent = "Sync"; await refreshItems();
+  const b = $("btn-sync"); b.classList.add("spinning");
+  try { await sendBg({ type: "SYNC" }); } finally { b.classList.remove("spinning"); }
+  b.dataset.count = ""; await refreshItems();
 };
 $("btn-lock").onclick = async () => { await sendBg({ type: "LOCK" }); await init(); };
 
@@ -502,4 +511,8 @@ $("btn-disable-2fa").onclick = async () => {
   setStatus(r.ok ? "Vault login 2FA disabled." : r.error || "Failed");
 };
 
+setIcon($("btn-sync"), "sync", "Sync");
+setIcon($("btn-lock"), "lock", "Lock");
+setIcon($("btn-scan-qr"), "qr", "Scan a 2FA QR code on this page");
+setIcon($("btn-gen-refresh"), "sync", "New password");
 void init();

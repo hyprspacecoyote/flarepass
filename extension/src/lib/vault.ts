@@ -36,6 +36,10 @@ const LEGACY_LOCAL_KEY = "vw_local_cache_v1";
 const META_KEY = "vw_meta_v2";
 const ITEM_KEY_PREFIX = "vw_item:";
 const SESSION_KEY = "vw_session_keys_v1";
+/** Copy of the unlocked session kept on disk only while auto-lock is set to Never. */
+const NEVER_LOCK_SESSION_KEY = "vw_never_lock_session_v1";
+/** lockTimeoutMinutes value meaning: stay unlocked across browser restarts. */
+export const NEVER_LOCK = -1;
 const PIN_KEY = "vw_pin_blob_v1";
 const PENDING_OPS_KEY = "vw_pending_ops_v1";
 const MAX_PIN_ATTEMPTS = 5;
@@ -177,7 +181,7 @@ export class ExtensionVaultStore {
 
   private isSessionExpired(unlockedAt: number): boolean {
     const mins = this.cache.lockTimeoutMinutes;
-    if (mins <= 0) return false; // 0 = never auto-lock until browser closes
+    if (mins <= 0) return false; // 0 = until browser closes, NEVER_LOCK = never
     return Date.now() - unlockedAt > mins * 60 * 1000;
   }
 
@@ -186,11 +190,30 @@ export class ExtensionVaultStore {
   }
 
   async setLockTimeoutMinutes(minutes: number): Promise<void> {
-    if (!Number.isFinite(minutes) || minutes < 0 || minutes > 1440) {
-      throw new Error("Lock timeout must be between 0 (never) and 1440 minutes");
+    if (!Number.isFinite(minutes) || (minutes !== NEVER_LOCK && (minutes < 0 || minutes > 1440))) {
+      throw new Error("Lock timeout must be -1 (never), 0 (browser close), or 1-1440 minutes");
     }
     this.cache.lockTimeoutMinutes = Math.floor(minutes);
     await this.persistMeta();
+    // Adds or removes the on-disk copy so it exists only while Never is selected.
+    if (this.vaultKey && this.token) await this.persistSession();
+    else await chrome.storage.local.remove(NEVER_LOCK_SESSION_KEY);
+  }
+
+  /** Saves the unlocked session for this browser session, and to disk too when auto-lock is Never. */
+  private async persistSession(): Promise<void> {
+    if (!this.vaultKey || !this.token) return;
+    const session: SessionState = {
+      vaultKeyB64: bytesToBase64(this.vaultKey),
+      token: this.token,
+      unlockedAt: this.unlockedAt,
+    };
+    await chrome.storage.session.set({ [SESSION_KEY]: session });
+    if (this.cache.lockTimeoutMinutes === NEVER_LOCK) {
+      await chrome.storage.local.set({ [NEVER_LOCK_SESSION_KEY]: session });
+    } else {
+      await chrome.storage.local.remove(NEVER_LOCK_SESSION_KEY);
+    }
   }
 
   async hydrate(): Promise<void> {
@@ -212,7 +235,14 @@ export class ExtensionVaultStore {
     }
 
     const sess = await chrome.storage.session.get(SESSION_KEY);
-    const s = sess[SESSION_KEY] as SessionState | undefined;
+    let s = sess[SESSION_KEY] as SessionState | undefined;
+    // After a browser restart the session store is empty; with Never, restore from disk.
+    if (!s && this.cache.lockTimeoutMinutes === NEVER_LOCK) {
+      s = allLocal[NEVER_LOCK_SESSION_KEY] as SessionState | undefined;
+      if (s?.vaultKeyB64 && s.token) await chrome.storage.session.set({ [SESSION_KEY]: s });
+    } else if (allLocal[NEVER_LOCK_SESSION_KEY] && this.cache.lockTimeoutMinutes !== NEVER_LOCK) {
+      await chrome.storage.local.remove(NEVER_LOCK_SESSION_KEY);
+    }
     if (s?.vaultKeyB64 && s.token) {
       if (this.isSessionExpired(s.unlockedAt)) {
         await this.lock();
@@ -289,6 +319,7 @@ export class ExtensionVaultStore {
     this.domainIndex.clear();
     this.specialRuleIds.clear();
     await chrome.storage.session.remove(SESSION_KEY);
+    await chrome.storage.local.remove(NEVER_LOCK_SESSION_KEY);
     if (revokeServerSession && prevToken && prevOrigin) {
       await new WorkerApiClient(prevOrigin, prevToken).logout().catch(() => {});
     }
@@ -337,13 +368,7 @@ export class ExtensionVaultStore {
     this.token = res.token;
     this.unlockedAt = Date.now();
     await this.persistMeta();
-    await chrome.storage.session.set({
-      [SESSION_KEY]: {
-        vaultKeyB64: bytesToBase64(this.vaultKey),
-        token: this.token,
-        unlockedAt: this.unlockedAt,
-      },
-    });
+    await this.persistSession();
   }
 
   async unlockAndLogin(
@@ -426,13 +451,7 @@ export class ExtensionVaultStore {
     this.cache.pinnedKdf = loginRes.metadata.kdf;
     this.cache.metadata = loginRes.metadata;
     await this.persistMeta();
-    await chrome.storage.session.set({
-      [SESSION_KEY]: {
-        vaultKeyB64: bytesToBase64(this.vaultKey),
-        token: this.token,
-        unlockedAt: this.unlockedAt,
-      },
-    });
+    await this.persistSession();
 
     await this.rebuildDecryptedIndex();
     if (loginRes.sync) {
@@ -885,13 +904,7 @@ export class ExtensionVaultStore {
     this.unlockedAt = Date.now();
     this.cache.serverOrigin = serverOrigin;
     await this.persistLocal();
-    await chrome.storage.session.set({
-      [SESSION_KEY]: {
-        vaultKeyB64,
-        token,
-        unlockedAt: this.unlockedAt,
-      },
-    });
+    await this.persistSession();
     await this.rebuildDecryptedIndex();
     await this.sync();
   }
@@ -983,13 +996,7 @@ export class ExtensionVaultStore {
         this.vaultKey = vaultKey;
         this.token = parsed.token;
         this.unlockedAt = Date.now();
-        await chrome.storage.session.set({
-          [SESSION_KEY]: {
-            vaultKeyB64: parsed.vaultKeyB64,
-            token: parsed.token,
-            unlockedAt: this.unlockedAt,
-          },
-        });
+        await this.persistSession();
         await this.rebuildDecryptedIndex();
         await this.sync().catch(() => {});
       } catch {
