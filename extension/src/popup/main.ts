@@ -1,10 +1,12 @@
 import { flashCheck, setIcon, type IconName } from "./icons.js";
+import { CATEGORIES } from "../lib/categories.js";
 import type { ExtensionSettings, GeneratorHistoryEntry } from "../lib/types.js";
 
 interface ItemSummary {
   id: string; type: string; title: string; domains: string[]; username?: string;
   has_password: boolean; has_totp: boolean; passkey_count: number;
   favorite: boolean; preferred_for_domain: boolean; trashed_at?: string | null;
+  folder: string | null; group: string; category: string; ports: string[]; port_scoped: boolean;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -36,6 +38,7 @@ const flash = (b: HTMLButtonElement, label: string, ms = 1000) => {
 const views = {
   unlock: $("view-unlock"), vault: $("view-vault"), generate: $("view-generate"),
   health: $("view-health"), trash: $("view-trash"), settings: $("view-settings"),
+  item: $("view-item"),
 };
 const topbarActions = $("topbar-actions"), tabbar = $("tabbar");
 const unlockError = $("unlock-error"), vaultStatus = $("vault-status");
@@ -54,7 +57,8 @@ const copyBg = (text: string) => sendBg({ type: "COPY_SECRET", text });
 function showTab(name: keyof typeof views) {
   for (const [k, v] of Object.entries(views)) v.hidden = k !== name;
   topbarActions.hidden = tabbar.hidden = name === "unlock";
-  tabbar.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  const activeTab = name === "item" ? "vault" : name;
+  tabbar.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === activeTab));
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -65,9 +69,9 @@ function showVaultToast(msg: string) {
   toastTimer = setTimeout(() => { vaultStatus.hidden = true; }, 2200);
 }
 
-/** Rounded letter badge; the hue comes from the name so each site keeps its color. */
+/** Rounded letter badge: the letter comes from the title, the hue from the title so it stays stable. */
 function avatar(name: string): HTMLElement {
-  const label = name.replace(/^(https?:\/\/)?(www\.)?/i, "").trim();
+  const label = name.trim();
   let h = 0;
   for (const ch of label.toLowerCase()) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   const a = el("span", "avatar", (label.match(/[\p{L}\p{N}]/u)?.[0] ?? "•").toUpperCase());
@@ -117,12 +121,105 @@ function renderItemCard(item: ItemSummary, fillMode: "match" | "force" | "none")
       if (r.ok && r.password) { await copyBg(r.password); flashCheck(b); showVaultToast("Password copied"); }
     }));
   }
+  actions.push(iconChip("star", item.favorite ? "Remove from favorites" : "Add to favorites", async () => {
+    await sendBg({ type: "UPDATE_ITEM_META", id: item.id, favorite: !item.favorite });
+    await refreshItems();
+  }, `icon-chip star${item.favorite ? " on" : ""}`));
   actions.push(iconChip("trash", "Move to trash", async () => { await sendBg({ type: "TRASH_ITEM", id: item.id }); await refreshItems(); }, "icon-chip quiet danger"));
-  const card = makeCard(item.title + (item.passkey_count > 0 ? " · passkey" : ""), item.username || item.domains[0] || item.type, actions, item.preferred_for_domain, item.domains[0] || item.title);
+  const card = makeCard(item.title + (item.passkey_count > 0 ? " · passkey" : ""), item.username || item.domains[0] || item.type, actions, item.preferred_for_domain, item.title || item.domains[0] || "");
   card.tabIndex = 0;
   card.classList.add("vault-row");
+  card.onclick = (e) => { if (!(e.target as HTMLElement).closest("button")) void openItem(item); };
   return card;
 }
+
+// Filter row: All, Favorites, then folders and detected categories that have items.
+const FILTER_KEY = "fp_vault_filter";
+let activeFilter = (() => { try { return localStorage.getItem(FILTER_KEY) || "all"; } catch { return "all"; } })();
+function setFilter(f: string) {
+  activeFilter = f;
+  try { localStorage.setItem(FILTER_KEY, f); } catch { /* per-viewer convenience only */ }
+  void refreshItems();
+}
+function renderFilterRow(items: ItemSummary[]) {
+  const counts = new Map<string, number>();
+  for (const i of items) counts.set(i.group, (counts.get(i.group) ?? 0) + 1);
+  const favCount = items.filter((i) => i.favorite).length;
+  const groups = [...counts.keys()].sort((a, b) =>
+    a === "Other" ? 1 : b === "Other" ? -1 : (counts.get(b)! - counts.get(a)!) || a.localeCompare(b));
+  if (activeFilter !== "all" && !(activeFilter === "fav" ? favCount : counts.has(activeFilter))) activeFilter = "all";
+  const chipFor = (key: string, label: string, n?: number) => {
+    const b = el("button", `filter-chip${activeFilter === key ? " active" : ""}`);
+    b.type = "button";
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(activeFilter === key));
+    b.append(label);
+    if (n !== undefined) b.append(el("span", "count", String(n)));
+    b.onclick = () => setFilter(key);
+    return b;
+  };
+  const chips = [chipFor("all", "All")];
+  if (favCount) chips.push(chipFor("fav", "★ Favorites", favCount));
+  for (const g of groups) chips.push(chipFor(g, g, counts.get(g)));
+  $("filter-row").replaceChildren(...chips);
+  $("filter-row").hidden = items.length === 0;
+  chips.find((c) => c.classList.contains("active"))?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+// A regular mouse wheel scrolls the filter row sideways.
+$("filter-row").addEventListener("wheel", (e) => {
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { $("filter-row").scrollLeft += e.deltaY; e.preventDefault(); }
+}, { passive: false });
+
+// Item sheet: organize a login (favorite, folder, port) without touching its secrets.
+let sheetItem: ItemSummary | null = null;
+async function updateMeta(patch: Record<string, unknown>) {
+  if (!sheetItem) return;
+  const r = await sendBg<{ ok: boolean; item?: ItemSummary; error?: string }>({ type: "UPDATE_ITEM_META", id: sheetItem.id, ...patch });
+  if (r.ok && r.item) fillSheet(r.item);
+  else showVaultToast(r.error || "Couldn't save");
+}
+let knownFolders: string[] = [];
+function fillSheet(item: ItemSummary) {
+  sheetItem = item;
+  $("item-avatar").replaceChildren(avatar(item.title || item.domains[0] || ""));
+  $("item-title").textContent = item.title;
+  const site = item.domains[0] ? item.domains[0] + (item.ports.length === 1 && !item.domains[0].includes(":") ? `:${item.ports[0]}` : "") : "";
+  $("item-sub").textContent = [item.username, site].filter(Boolean).join(" · ");
+  $<HTMLInputElement>("item-fav").checked = item.favorite;
+  const sel = $<HTMLSelectElement>("item-folder");
+  const opt = (value: string, label: string) => { const o = el("option", undefined, label); o.value = value; return o; };
+  const folderNames = [...new Set([...CATEGORIES, ...knownFolders, ...(item.folder ? [item.folder] : [])])];
+  sel.replaceChildren(opt("", `Automatic · ${item.category}`), ...folderNames.map((f) => opt(f, f)), opt("__new", "New folder…"));
+  sel.value = item.folder ?? "";
+  $("item-new-folder-row").hidden = true;
+  $("item-port-row").hidden = item.ports.length === 0;
+  $("item-port-label").textContent = `Only on port ${item.ports.join(", ")}`;
+  $<HTMLInputElement>("item-port").checked = item.port_scoped;
+}
+async function openItem(item: ItemSummary) {
+  const r = await sendBg<{ ok: boolean; folders?: string[] }>({ type: "LIST_FOLDERS" });
+  knownFolders = r.folders ?? [];
+  fillSheet(item);
+  showTab("item");
+}
+$<HTMLInputElement>("item-fav").onchange = (e) => void updateMeta({ favorite: (e.target as HTMLInputElement).checked });
+$<HTMLInputElement>("item-port").onchange = (e) => void updateMeta({ portOnly: (e.target as HTMLInputElement).checked });
+$<HTMLSelectElement>("item-folder").onchange = (e) => {
+  const v = (e.target as HTMLSelectElement).value;
+  if (v === "__new") { $("item-new-folder-row").hidden = false; $("item-new-folder").focus(); return; }
+  void updateMeta({ folder: v || null });
+};
+const addFolder = () => {
+  const name = $<HTMLInputElement>("item-new-folder").value.trim();
+  if (!name) return;
+  knownFolders = [...new Set([...knownFolders, name])];
+  $<HTMLInputElement>("item-new-folder").value = "";
+  void updateMeta({ folder: name });
+};
+$("btn-item-new-folder").onclick = addFolder;
+$("item-new-folder").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addFolder(); } });
+$("btn-item-back").onclick = () => { showTab("vault"); void refreshItems(); };
 
 let renderGeneration = 0;
 async function refreshItems() {
@@ -131,11 +228,20 @@ async function refreshItems() {
   const res = await sendBg<{ ok: boolean; matched: ItemSummary[]; results: ItemSummary[] }>({ type: "QUERY_ITEMS", url: currentTabUrl, query });
   if (!res.ok || gen !== renderGeneration) return; // a newer search is already on its way
   const matchedIds = new Set(res.matched.map((i) => i.id));
-  const showMatched = res.matched.length > 0 && !query;
+  const all = res.results;
+  renderFilterRow(all);
+  const isAll = activeFilter === "all";
+  const shownItems = isAll ? all : activeFilter === "fav" ? all.filter((i) => i.favorite) : all.filter((i) => i.group === activeFilter);
+  const showMatched = res.matched.length > 0 && !query && isAll;
   $("section-matched").hidden = !showMatched;
   $("list-matched").replaceChildren(...(showMatched ? res.matched.map((i) => renderItemCard(i, "match")) : []));
   const fillModeFor = (i: ItemSummary): "match" | "force" | "none" =>
     !currentTabUrl ? "none" : matchedIds.has(i.id) || i.type === "card" || i.type === "identity" ? "match" : "force";
+  const favs = isAll && !query ? all.filter((i) => i.favorite) : [];
+  $("section-favorites").hidden = favs.length === 0;
+  $("list-favorites").replaceChildren(...favs.map((i) => renderItemCard(i, fillModeFor(i))));
+  $("all-label").textContent = isAll ? "All" : activeFilter === "fav" ? "Favorites" : activeFilter;
+  res.results = shownItems;
   const list = $("list-all");
   if (!res.results.length) {
     list.replaceChildren(el("p", "empty-state", query ? "No matches" : "No logins yet"));
@@ -566,6 +672,7 @@ $("view-vault").addEventListener("keydown", (e) => {
 });
 
 setIcon($("btn-sync"), "sync", "Sync");
+setIcon($("btn-item-back"), "back", "Back");
 setIcon($("btn-lock"), "lock", "Lock");
 setIcon($("btn-scan-qr"), "qr", "Scan a 2FA QR code on this page");
 setIcon($("btn-gen-refresh"), "sync", "New password");

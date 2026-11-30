@@ -68,14 +68,41 @@
         <input id="input-search" type="search" placeholder="Search logins, domains, tags…" autofocus />
         <button id="btn-scan-qr" class="icon-btn" title="Scan 2FA QR from active tab">QR</button>
       </div>
+      <div id="filter-row" class="filter-row" role="tablist" aria-label="Filter"></div>
       <p id="vault-status" class="status-text" hidden></p>
       <div id="section-matched" class="section" hidden>
         <div class="section-label">This Site</div>
         <div id="list-matched" class="item-list"></div>
       </div>
+      <div id="section-favorites" class="section" hidden>
+        <div class="section-label">Favorites</div>
+        <div id="list-favorites" class="item-list"></div>
+      </div>
       <div class="section">
-        <div class="section-label" id="all-label">Vault</div>
+        <div class="section-label" id="all-label">All</div>
         <div id="list-all" class="item-list"></div>
+      </div>
+    </main>
+
+    <main id="view-item" class="panel" hidden>
+      <div class="stack-lg">
+        <div class="sheet-head">
+          <button id="btn-item-back" class="icon-btn" type="button"></button>
+          <span id="item-avatar"></span>
+          <div class="item-meta">
+            <div id="item-title" class="item-title"></div>
+            <div id="item-sub" class="item-sub"></div>
+          </div>
+        </div>
+        <div class="group">
+          <label class="set-row"><span>Favorite</span><input id="item-fav" class="switch" type="checkbox" /></label>
+          <label class="set-row"><span>Folder</span><select id="item-folder"></select></label>
+          <div id="item-new-folder-row" class="set-row" hidden>
+            <input id="item-new-folder" type="text" maxlength="40" placeholder="Folder name" />
+            <button id="btn-item-new-folder" class="btn-secondary" type="button">Add</button>
+          </div>
+          <label id="item-port-row" class="set-row" hidden><span id="item-port-label">Only on this port</span><input id="item-port" class="switch" type="checkbox" /></label>
+        </div>
       </div>
     </main>
 

@@ -23,6 +23,8 @@ import { loadSettings, saveSettings } from "../lib/settings.js";
 import { effectiveTotpCode, generateTotpAt } from "../lib/totp.js";
 import type { ExtensionSettings, VaultItem } from "../lib/types.js";
 import { WorkerApiClient } from "../lib/api.js";
+import { detectCategory } from "../lib/categories.js";
+import { folderOf, groupOf, isPortScoped, portsOf, withFolder, withPortScope } from "../lib/item-meta.js";
 import { ExtensionVaultStore, normalizeServerOrigin } from "../lib/vault.js";
 import {
   createPasskey,
@@ -172,6 +174,11 @@ function summarize(item: VaultItem) {
     favorite: item.favorite,
     preferred_for_domain: item.preferred_for_domain,
     tags: item.tags ?? [],
+    folder: folderOf(item),
+    group: groupOf(item),
+    category: detectCategory(item),
+    ports: portsOf(item),
+    port_scoped: isPortScoped(item),
     agent_policy: item.agent_policy,
     trashed_at: item.trashed_at ?? null,
     updated_at: item.updated_at,
@@ -891,6 +898,29 @@ async function handleMessage(
       const totp = await generateTotpAt(item.totp);
       const eff = effectiveTotpCode(totp, settings.totp_rollover_seconds);
       return { ok: true, totp, effective_code: eff.code, rolled_over: eff.rolledOver };
+    }
+
+    case "UPDATE_ITEM_META": {
+      // Changes only organization fields, so the popup never handles secrets to edit them.
+      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
+      const existing = store.getItemById(String(msg.id ?? ""));
+      if (!existing) return { ok: false, error: "Item not found" };
+      let next: VaultItem = { ...existing };
+      if (typeof msg.favorite === "boolean") next.favorite = msg.favorite;
+      if (msg.folder === null || typeof msg.folder === "string") next = withFolder(next, msg.folder || null);
+      if (typeof msg.portOnly === "boolean") next = withPortScope(next, msg.portOnly);
+      await store.saveItem(next);
+      return { ok: true, item: summarize(store.getItemById(next.id) ?? next) };
+    }
+
+    case "LIST_FOLDERS": {
+      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
+      const folders = new Set<string>();
+      for (const i of store.getItems()) {
+        const f = folderOf(i);
+        if (f && !i.trashed_at) folders.add(f);
+      }
+      return { ok: true, folders: [...folders].sort((a, b) => a.localeCompare(b)) };
     }
 
     case "SAVE_ITEM": {

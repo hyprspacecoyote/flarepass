@@ -11,6 +11,8 @@ const PATHS = {
   copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
   restore: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  star: '<path d="M12 2.8l2.8 5.7 6.3.9-4.55 4.45 1.07 6.25L12 17.15l-5.62 2.95 1.07-6.25L2.9 9.4l6.3-.9z"/>',
+  back: '<path d="m15 18-6-6 6-6"/>',
 } as const;
 
 export type IconName = keyof typeof PATHS;
