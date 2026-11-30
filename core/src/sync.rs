@@ -42,6 +42,9 @@ pub struct InitVaultRequest {
     /// Required when `totp_secret_b32` is provided to prove the authenticator app is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<String>,
+    /// Name shown in Settings → Devices for the session this creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

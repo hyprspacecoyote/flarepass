@@ -299,6 +299,9 @@ pub struct VaultItem {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_fields: Vec<CustomField>,
+    /// Row icon: absent = two-letter monogram, "site" = the site's favicon, otherwise a symbol name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,6 +351,9 @@ pub struct VaultItemSummary {
     pub favorite: bool,
     pub preferred_for_domain: bool,
     pub tags: Vec<String>,
+    /// Site addresses (no secrets), for port detection and the site icon.
+    pub uris: Vec<String>,
+    pub icon: Option<String>,
     pub agent_policy: AgentPolicy,
     pub trashed_at: Option<String>,
     pub updated_at: String,
@@ -371,6 +377,8 @@ impl From<&VaultItem> for VaultItemSummary {
             favorite: item.favorite,
             preferred_for_domain: item.preferred_for_domain,
             tags: item.tags.clone(),
+            uris: item.uris.iter().map(|u| u.uri.clone()).collect(),
+            icon: item.icon.clone(),
             agent_policy: item.agent_policy,
             trashed_at: item.trashed_at.clone(),
             updated_at: item.updated_at.clone(),
@@ -483,6 +491,7 @@ impl VaultItem {
             agent_policy: AgentPolicy::Prompt,
             notes: None,
             custom_fields: Vec::new(),
+            icon: None,
             trashed_at: None,
             last_used_at: None,
             created_at: now.clone(),

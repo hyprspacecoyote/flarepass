@@ -8,7 +8,8 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "preview:ui": "vite --config preview/vite.config.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0"

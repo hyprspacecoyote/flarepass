@@ -23,7 +23,7 @@ import { loadSettings, saveSettings } from "../lib/settings.js";
 import { effectiveTotpCode, generateTotpAt } from "../lib/totp.js";
 import type { ExtensionSettings, VaultItem } from "../lib/types.js";
 import { WorkerApiClient } from "../lib/api.js";
-import { detectCategory } from "../lib/categories.js";
+import { detectCategory } from "../../../ui/categories.js";
 import { folderOf, groupOf, isPortScoped, portsOf, withFolder, withPortScope } from "../lib/item-meta.js";
 import { ExtensionVaultStore, normalizeServerOrigin } from "../lib/vault.js";
 import {
@@ -175,6 +175,7 @@ function summarize(item: VaultItem) {
     preferred_for_domain: item.preferred_for_domain,
     tags: item.tags ?? [],
     folder: folderOf(item),
+    icon: item.icon ?? null,
     group: groupOf(item),
     category: detectCategory(item),
     ports: portsOf(item),
@@ -909,6 +910,9 @@ async function handleMessage(
       if (typeof msg.favorite === "boolean") next.favorite = msg.favorite;
       if (msg.folder === null || typeof msg.folder === "string") next = withFolder(next, msg.folder || null);
       if (typeof msg.portOnly === "boolean") next = withPortScope(next, msg.portOnly);
+      if (msg.icon === null || (typeof msg.icon === "string" && /^[a-z]{2,12}$/.test(msg.icon))) {
+        if (msg.icon) next.icon = msg.icon; else delete next.icon;
+      }
       await store.saveItem(next);
       return { ok: true, item: summarize(store.getItemById(next.id) ?? next) };
     }

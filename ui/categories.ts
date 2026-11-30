@@ -1,5 +1,18 @@
-// Automatic categories for items without a folder. Deliberately few, so the filter row stays short.
-import { normalizeHost } from "./domain.js";
+// Automatic categories for items without a folder, shared by the extension and the desktop app.
+// Deliberately few, so the filter row and sidebar stay short.
+
+/** Lowercase host without "www." or port, from a bare host or a URL; null if unparseable. */
+function normalizeHost(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s.includes("://") ? s : `https://${s}`);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.hostname.toLowerCase().replace(/\.+$/, "").replace(/^www\.(?=.+\.)/, "") || null;
+  } catch {
+    return null;
+  }
+}
 
 export const CATEGORIES = ["Finance", "Shopping", "Social", "Work", "Media", "Dev", "Home"] as const;
 export type Category = (typeof CATEGORIES)[number] | "Other";

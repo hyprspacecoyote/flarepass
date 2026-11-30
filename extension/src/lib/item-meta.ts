@@ -1,5 +1,5 @@
 // Folder, category and port-scope helpers shared by the background worker and tests.
-import { detectCategory, type Category } from "./categories.js";
+import { detectCategory, type Category } from "../../../ui/categories.js";
 import { normalizeHostWithPort } from "./domain.js";
 import type { UriRule, VaultItem } from "./types.js";
 

@@ -1,0 +1,865 @@
+/*
+ * Flarepass design system, shared by the browser extension popup and the desktop app.
+ * Each surface imports this first, then adds only its own layout. Change a look here once.
+ */
+
+/* ---------- Tokens ---------- */
+:root {
+  --bg: #f6f7f9;
+  --sidebar: #ffffff;
+  --surface: #ffffff;
+  --surface-hover: #f2f3f5;
+  --active-bg: #eceef1;
+  --border: #e3e5e9;
+  --text: #1d1f21;
+  --text-muted: #6b7280;
+  --accent: #f6821f;
+  --accent-hover: #e07213;
+  /* Dark ink on the orange accent: 7:1 contrast instead of white's 2.6:1. */
+  --on-accent: #1a1206;
+  --link: #0051c3;
+  --danger: #dc2626;
+  --success: #2ea043;
+  --star: #e5a50a;
+
+  --font-sans: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, Menlo, monospace;
+
+  /* Type scale in whole pixels (fractional sizes blur on Windows). Surfaces may raise these. */
+  --fs-xs: 10px;
+  --fs-sm: 11px;
+  --fs-md: 12px;
+  --fs-lg: 13px;
+
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --control-h: 26px;
+  --row-h: 34px;
+  --ease: 120ms ease;
+
+  color-scheme: light;
+  accent-color: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b0a09;
+    --sidebar: #100f0d;
+    --surface: #141210;
+    --surface-hover: #1d1a17;
+    --active-bg: #231f1b;
+    --border: #26221e;
+    --text: #edeae4;
+    --text-muted: #9c948a;
+    --link: #60a5fa;
+    color-scheme: dark;
+  }
+}
+
+/* ---------- Base ---------- */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-md);
+  line-height: 1.35;
+  -webkit-font-smoothing: antialiased;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.space-between {
+  justify-content: space-between;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stack-lg {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.stack-lg > section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wide {
+  width: 100%;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.divider {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 4px 0;
+}
+
+/* ---------- Text ---------- */
+.section-label {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.error-text {
+  color: var(--danger);
+  font-size: var(--fs-sm);
+}
+
+.status-text {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.empty-state {
+  padding: 22px 12px;
+  text-align: center;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+
+/* ---------- Fields ---------- */
+input[type="text"],
+input[type="password"],
+input[type="search"],
+input[type="url"],
+input[type="number"],
+select,
+textarea {
+  width: 100%;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  padding: 5px 8px;
+  font: inherit;
+  font-size: var(--fs-md);
+  outline: none;
+  transition: border-color var(--ease);
+}
+
+textarea {
+  resize: vertical;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+}
+
+input[type="range"] {
+  width: 100%;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  cursor: pointer;
+}
+
+/* ---------- Buttons ---------- */
+button {
+  font: inherit;
+  transition: background-color var(--ease), color var(--ease), border-color var(--ease), opacity var(--ease);
+}
+
+button:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button:focus-visible,
+summary:focus-visible,
+select:focus-visible,
+.file-btn:focus-within,
+.switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  border: none;
+  border-radius: var(--radius-sm);
+  min-height: var(--control-h);
+  padding: 0 12px;
+  font-size: var(--fs-md);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-primary:hover {
+  background: var(--accent-hover);
+}
+
+.btn-secondary {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  min-height: var(--control-h);
+  padding: 0 10px;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-secondary:hover {
+  background: var(--surface-hover);
+}
+
+.btn-ghost {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  border-radius: var(--radius-sm);
+  min-height: var(--control-h);
+  padding: 0 8px;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-ghost:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.btn-ghost.danger:hover,
+.btn-secondary.danger:hover {
+  color: var(--danger);
+}
+
+/* Square icon button with a border (toolbar actions). */
+.icon-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  min-width: var(--control-h);
+  height: var(--control-h);
+  padding: 0 6px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.icon-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.icon-btn.danger:hover {
+  color: var(--danger);
+}
+
+.icon-btn.spinning svg {
+  animation: fp-spin 0.9s linear infinite;
+}
+
+/* Count of offline edits waiting to sync. */
+.icon-btn[data-count]:not([data-count=""])::after {
+  content: attr(data-count);
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
+}
+
+/* Borderless icon button used inside rows. */
+.icon-chip {
+  display: inline-grid;
+  place-items: center;
+  width: var(--control-h);
+  height: var(--control-h);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.icon-chip:hover {
+  background: var(--active-bg);
+  color: var(--text);
+}
+
+.icon-chip:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.icon-chip.primary {
+  color: var(--accent);
+}
+
+.icon-chip.primary:hover {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.icon-chip.danger:hover {
+  color: var(--danger);
+}
+
+.icon-chip.ok {
+  color: var(--success);
+}
+
+.icon-chip.star.on {
+  color: var(--star);
+}
+
+.icon-chip.star.on svg {
+  fill: currentColor;
+}
+
+.icon-btn svg,
+.icon-chip svg {
+  display: block;
+}
+
+/* Two or three choices in one control. */
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.segmented button {
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  padding: 4px 10px;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.segmented button.active {
+  background: var(--active-bg);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--border);
+}
+
+/* File picker that looks like a button. */
+.file-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  overflow: hidden;
+  text-align: center;
+}
+
+.file-btn input[type="file"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/* ---------- Switch ---------- */
+.switch {
+  appearance: none;
+  flex-shrink: 0;
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--border);
+  cursor: pointer;
+  transition: background-color 160ms ease;
+}
+
+.switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 30%);
+  transition: transform 160ms ease;
+}
+
+.switch:checked {
+  background: var(--accent);
+}
+
+.switch:checked::before {
+  transform: translateX(12px);
+}
+
+/* ---------- Grouped settings ---------- */
+.group {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: var(--row-h);
+  padding: 5px 10px;
+  font-size: var(--fs-md);
+  color: var(--text);
+}
+
+.set-row + .set-row {
+  border-top: 1px solid var(--border);
+}
+
+label.set-row {
+  cursor: pointer;
+}
+
+label.set-row:hover,
+.set-row:focus-within {
+  background: var(--surface-hover);
+}
+
+.set-row > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.set-row select {
+  width: auto;
+  flex-shrink: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+  text-align: right;
+  padding: 3px 4px;
+  cursor: pointer;
+}
+
+.set-row select:hover,
+.set-row select:focus {
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.set-row input[type="text"],
+.set-row input[type="password"] {
+  flex: 1;
+  background: transparent;
+  border-color: transparent;
+  padding: 4px 0;
+}
+
+.disclosure {
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+}
+
+.disclosure > summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 2px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure > summary::after {
+  content: "›";
+  margin-left: 5px;
+  transition: transform 160ms ease;
+}
+
+.disclosure[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.disclosure[open] > summary {
+  margin-bottom: 8px;
+}
+
+/* ---------- Item lists ---------- */
+.item-list {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.item-list:empty {
+  display: none;
+}
+
+.item-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 6px 6px 8px;
+  outline: none;
+}
+
+.item-card + .item-card {
+  border-top: 1px solid var(--border);
+}
+
+.item-card:hover {
+  background: var(--surface-hover);
+}
+
+.item-card.selected,
+.item-card:focus-visible {
+  background: var(--active-bg);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.item-card.preferred {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.item-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.item-title {
+  font-weight: 600;
+  font-size: var(--fs-md);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.item-sub {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.item-actions {
+  display: flex;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+/* Secondary row actions appear on hover or keyboard focus; the primary one and stars stay. */
+.item-card .icon-chip:not(.primary):not(.on):not(.ok) {
+  opacity: 0;
+}
+
+.item-card:hover .icon-chip,
+.item-card:focus-within .icon-chip {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .item-card .icon-chip {
+    opacity: 1 !important;
+  }
+}
+
+/* Rounded letter badge; the hue comes from the title (set inline as --hue). */
+.avatar {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: hsl(var(--hue, 24) 55% 42%);
+  color: #fff;
+  font-size: var(--fs-md);
+  font-weight: 700;
+}
+
+.avatar {
+  font-size: var(--fs-xs);
+  letter-spacing: 0.02em;
+}
+
+.avatar.lg {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  font-size: var(--fs-lg);
+}
+
+.avatar.symbol svg {
+  width: 15px;
+  height: 15px;
+}
+
+.avatar.lg.symbol svg {
+  width: 19px;
+  height: 19px;
+}
+
+.avatar.site {
+  background: #fff;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.avatar.site img {
+  width: 70%;
+  height: 70%;
+  object-fit: contain;
+}
+
+/* Icon picker in a login's sheet: monogram, site icon, or a symbol. */
+.set-row.icon-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.icon-choices {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.icon-choice {
+  display: grid;
+  place-items: center;
+  height: var(--control-h);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.icon-choice:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.icon-choice.active {
+  background: var(--active-bg);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.icon-choice .mono-text {
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+/* ---------- Filter chips ---------- */
+.filter-row {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.filter-row::-webkit-scrollbar {
+  display: none;
+}
+
+.filter-chip {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.filter-chip:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.filter-chip.active {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+}
+
+.filter-chip svg {
+  display: block;
+}
+
+.count {
+  font-weight: 500;
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Stats ---------- */
+.stat-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 7px 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.stat-box span {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-box small {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.stat-box.zero span {
+  color: var(--text-muted);
+  opacity: 0.7;
+}
+
+.stat-box.warn span {
+  color: var(--accent);
+}
+
+.stat-box.bad span {
+  color: var(--danger);
+}
+
+/* ---------- Toast ---------- */
+.toast {
+  position: fixed;
+  z-index: 200;
+  padding: 7px 12px;
+  border-radius: var(--radius-md);
+  background: var(--text);
+  color: var(--bg);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-align: center;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 25%);
+}
+
+/* ---------- Brand ---------- */
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: var(--fs-lg);
+  letter-spacing: -0.01em;
+}
+
+.brand-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+@keyframes fp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

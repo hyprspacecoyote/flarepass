@@ -381,6 +381,7 @@ pub fn import_bitwarden_json(json_str: &str, now_iso: &str) -> Result<BitwardenI
             agent_policy: AgentPolicy::Prompt,
             notes: raw.notes.filter(|s| !s.is_empty()),
             custom_fields,
+            icon: None,
             trashed_at: None,
             last_used_at: None,
             created_at: raw.creation_date.unwrap_or_else(|| now_iso.to_string()),

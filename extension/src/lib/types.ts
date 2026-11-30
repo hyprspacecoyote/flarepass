@@ -130,6 +130,8 @@ export interface VaultItem {
   agent_policy: AgentPolicy;
   notes?: string;
   custom_fields?: CustomField[];
+  /** Row icon: absent = two-letter monogram, "site" = the site's favicon, otherwise a symbol name. */
+  icon?: string;
   trashed_at?: string;
   last_used_at?: string;
   created_at: string;

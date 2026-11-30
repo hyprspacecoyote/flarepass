@@ -192,6 +192,7 @@ fn main() -> Result<()> {
                 auth_key_b64: (*keys.auth_key_b64()).clone(),
                 totp_secret_b32: None,
                 totp_code: None,
+                device_label: Some(format!("flarepass CLI · {}", std::env::consts::OS)),
             })?;
             store.save_metadata(&server_origin, &res.metadata)?;
             store.save_session_secrets(&keys, &res.token)?;
@@ -227,7 +228,7 @@ fn main() -> Result<()> {
             let res = client.login(&LoginRequest {
                 auth_key_b64: B64.encode(*auth_key),
                 totp_code: totp,
-                device_label: Some("flarepass-cli".into()),
+                device_label: Some(format!("flarepass CLI · {}", std::env::consts::OS)),
                 since: None,
             })?;
             if res.metadata.kdf != kdf {

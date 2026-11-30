@@ -88,6 +88,19 @@ const EMPTY_CACHE: LocalEncryptedCache = {
   encryptedItems: {},
 };
 
+/** Readable name for this browser in Settings → Devices, e.g. "Brave · Windows". */
+export function deviceLabel(): string {
+  const ua = navigator.userAgent;
+  const uaData = (navigator as Navigator & { userAgentData?: { brands?: Array<{ brand: string }>; platform?: string } }).userAgentData;
+  const brands = (uaData?.brands ?? []).map((b) => b.brand);
+  const browser =
+    brands.find((b) => /Brave|Edge|Opera|Vivaldi|Arc/.test(b)) ??
+    (/Firefox\//.test(ua) ? "Firefox" : /Edg\//.test(ua) ? "Edge" : brands.includes("Google Chrome") ? "Chrome" : "Chromium");
+  const p = uaData?.platform || ua;
+  const os = /Win/i.test(p) ? "Windows" : /Mac/i.test(p) ? "macOS" : /CrOS/i.test(p) ? "ChromeOS" : /Linux/i.test(p) ? "Linux" : "";
+  return os ? `${browser} · ${os}` : browser;
+}
+
 export function normalizeServerOrigin(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) throw new Error("Enter your Flarepass server address");
@@ -348,6 +361,7 @@ export class ExtensionVaultStore {
       kdf,
       wrapped_vault_key: wrappedVaultKey,
       auth_key_b64: bytesToBase64(authKey),
+      device_label: deviceLabel(),
     });
     authKey.fill(0);
 
@@ -393,7 +407,7 @@ export class ExtensionVaultStore {
         const res = await api.login({
           auth_key_b64: bytesToBase64(authKey),
           totp_code: totpCode,
-          device_label: "Flarepass Extension",
+          device_label: deviceLabel(),
           since: localSince,
         });
         assertNoKdfDowngrade(this.cache.pinnedKdf, res.metadata.kdf);
@@ -422,7 +436,7 @@ export class ExtensionVaultStore {
       loginRes = await api.login({
         auth_key_b64: bytesToBase64(authKey),
         totp_code: totpCode,
-        device_label: "Flarepass Extension",
+        device_label: deviceLabel(),
         since: localSince,
       });
 

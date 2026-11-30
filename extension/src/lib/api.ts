@@ -54,6 +54,7 @@ export class WorkerApiClient {
     kdf: KdfParams;
     wrapped_vault_key: WrappedVaultKey;
     auth_key_b64: string;
+    device_label?: string;
   }) => this.req<{ token: string; expires_at: number; metadata: VaultMetadata }>("/api/init", "POST", payload);
   login = (payload: { auth_key_b64: string; totp_code?: string; device_label?: string; since?: number }) =>
     this.req<{ token: string; expires_at: number; metadata: VaultMetadata; sync?: SyncPullResponse }>("/api/login", "POST", payload);

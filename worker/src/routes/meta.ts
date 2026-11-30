@@ -167,7 +167,7 @@ export async function handleInit(request: Request, env: Env): Promise<Response> 
     throw err;
   }
 
-  const session = await createSession(env, "initial-setup");
+  const session = await createSession(env, typeof body.device_label === "string" ? body.device_label : undefined);
   return jsonResponse(
     {
       token: session.token,

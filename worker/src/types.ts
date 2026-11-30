@@ -54,6 +54,7 @@ export interface InitVaultRequest {
   auth_key_b64: string;
   totp_secret_b32?: string;
   totp_code?: string;
+  device_label?: string;
 }
 
 export interface LoginRequest {

@@ -1,12 +1,12 @@
-import { flashCheck, setIcon, type IconName } from "./icons.js";
-import { CATEGORIES } from "../lib/categories.js";
+import { ITEM_SYMBOLS, flashCheck, iconSvg, itemBadge, monogram, setIcon, type IconName } from "../../../ui/components.js";
+import { CATEGORIES } from "../../../ui/categories.js";
 import type { ExtensionSettings, GeneratorHistoryEntry } from "../lib/types.js";
 
 interface ItemSummary {
   id: string; type: string; title: string; domains: string[]; username?: string;
   has_password: boolean; has_totp: boolean; passkey_count: number;
   favorite: boolean; preferred_for_domain: boolean; trashed_at?: string | null;
-  folder: string | null; group: string; category: string; ports: string[]; port_scoped: boolean;
+  folder: string | null; icon: string | null; uris?: Array<{ uri: string }>; group: string; category: string; ports: string[]; port_scoped: boolean;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -16,7 +16,7 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
   if (text !== undefined) n.textContent = text;
   return n;
 };
-const chip = (text: string, onclick: (b: HTMLButtonElement) => void, cls = "chip-btn", title = "") => {
+const chip = (text: string, onclick: (b: HTMLButtonElement) => void, cls = "btn-ghost danger", title = "") => {
   const b = el("button", cls, text);
   if (title) b.title = title;
   b.onclick = () => onclick(b);
@@ -69,20 +69,9 @@ function showVaultToast(msg: string) {
   toastTimer = setTimeout(() => { vaultStatus.hidden = true; }, 2200);
 }
 
-/** Rounded letter badge: the letter comes from the title, the hue from the title so it stays stable. */
-function avatar(name: string): HTMLElement {
-  const label = name.trim();
-  let h = 0;
-  for (const ch of label.toLowerCase()) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  const a = el("span", "avatar", (label.match(/[\p{L}\p{N}]/u)?.[0] ?? "•").toUpperCase());
-  a.style.setProperty("--hue", String(h % 360));
-  a.setAttribute("aria-hidden", "true");
-  return a;
-}
-
-function makeCard(titleText: string, subText: string, actions: Node[], preferred = false, badge?: string) {
+function makeCard(titleText: string, subText: string, actions: Node[], preferred = false, badge?: HTMLElement) {
   const card = el("div", `item-card${preferred ? " preferred" : ""}`);
-  if (badge !== undefined) card.append(avatar(badge));
+  if (badge) card.append(badge);
   const meta = el("div", "item-meta");
   if (titleText) meta.append(el("div", "item-title", titleText));
   if (subText) meta.append(el("div", "item-sub", subText));
@@ -125,8 +114,8 @@ function renderItemCard(item: ItemSummary, fillMode: "match" | "force" | "none")
     await sendBg({ type: "UPDATE_ITEM_META", id: item.id, favorite: !item.favorite });
     await refreshItems();
   }, `icon-chip star${item.favorite ? " on" : ""}`));
-  actions.push(iconChip("trash", "Move to trash", async () => { await sendBg({ type: "TRASH_ITEM", id: item.id }); await refreshItems(); }, "icon-chip quiet danger"));
-  const card = makeCard(item.title + (item.passkey_count > 0 ? " · passkey" : ""), item.username || item.domains[0] || item.type, actions, item.preferred_for_domain, item.title || item.domains[0] || "");
+  actions.push(iconChip("trash", "Move to trash", async () => { await sendBg({ type: "TRASH_ITEM", id: item.id }); await refreshItems(); }, "icon-chip danger"));
+  const card = makeCard(item.title + (item.passkey_count > 0 ? " · passkey" : ""), item.username || item.domains[0] || item.type, actions, item.preferred_for_domain, itemBadge(item));
   card.tabIndex = 0;
   card.classList.add("vault-row");
   card.onclick = (e) => { if (!(e.target as HTMLElement).closest("button")) void openItem(item); };
@@ -182,7 +171,8 @@ async function updateMeta(patch: Record<string, unknown>) {
 let knownFolders: string[] = [];
 function fillSheet(item: ItemSummary) {
   sheetItem = item;
-  $("item-avatar").replaceChildren(avatar(item.title || item.domains[0] || ""));
+  $("item-avatar").replaceChildren(itemBadge(item, "lg"));
+  renderIconPicker(item);
   $("item-title").textContent = item.title;
   const site = item.domains[0] ? item.domains[0] + (item.ports.length === 1 && !item.domains[0].includes(":") ? `:${item.ports[0]}` : "") : "";
   $("item-sub").textContent = [item.username, site].filter(Boolean).join(" · ");
@@ -197,6 +187,25 @@ function fillSheet(item: ItemSummary) {
   $("item-port-label").textContent = `Only on port ${item.ports.join(", ")}`;
   $<HTMLInputElement>("item-port").checked = item.port_scoped;
 }
+function renderIconPicker(item: ItemSummary) {
+  const choice = (value: string | null, label: string, content: string | HTMLElement) => {
+    const b = el("button", `icon-choice${(item.icon ?? null) === value ? " active" : ""}`);
+    b.type = "button";
+    b.title = label;
+    b.setAttribute("aria-label", label);
+    b.setAttribute("aria-pressed", String((item.icon ?? null) === value));
+    if (typeof content === "string") b.innerHTML = content; else b.append(content);
+    b.onclick = () => void updateMeta({ icon: value });
+    return b;
+  };
+  const mono = el("span", "mono-text", monogram(item.title));
+  $("item-icons").replaceChildren(
+    choice(null, "Monogram", mono),
+    choice("site", "Site icon", iconSvg("globe")),
+    ...ITEM_SYMBOLS.map((s) => choice(s, s, iconSvg(s as IconName))),
+  );
+}
+
 async function openItem(item: ItemSummary) {
   const r = await sendBg<{ ok: boolean; folders?: string[] }>({ type: "LIST_FOLDERS" });
   knownFolders = r.folders ?? [];
@@ -307,7 +316,7 @@ async function refreshTrash() {
   list.replaceChildren(
     ...res.results.map((i) => makeCard(i.title, i.username || i.domains[0] || "Trashed", [
       iconChip("restore", "Restore", async () => { await sendBg({ type: "RESTORE_ITEM", id: i.id }); await refreshTrash(); }, "icon-chip primary"),
-      iconChip("trash", "Delete forever", async () => { await sendBg({ type: "DELETE_ITEM", id: i.id }); await refreshTrash(); }, "icon-chip quiet danger"),
+      iconChip("trash", "Delete forever", async () => { await sendBg({ type: "DELETE_ITEM", id: i.id }); await refreshTrash(); }, "icon-chip danger"),
     ])),
   );
 }
@@ -340,13 +349,14 @@ async function updateSetting(patch: Partial<ExtensionSettings>) {
 async function refreshSessions() {
   const r = await sendBg<{ ok: boolean; sessions?: Array<{ id: string; device_label: string; created_at: number; is_current: boolean }>; error?: string }>({ type: "LIST_SESSIONS" });
   if (!r.ok || !r.sessions) { $("list-sessions").replaceChildren(); return; }
+  r.sessions.sort((a, b) => Number(b.is_current) - Number(a.is_current));
   $("btn-revoke-others").hidden = r.sessions.length <= 1;
   $("list-sessions").replaceChildren(
     ...r.sessions.map((s) =>
       makeCard(
-        s.is_current ? `${s.device_label} (This device)` : s.device_label,
+        s.is_current ? `${s.device_label || "This browser"} · this device` : s.device_label || "Unnamed device",
         new Date(s.created_at * 1000).toLocaleDateString(),
-        s.is_current ? [] : [chip("Revoke", async () => {
+        s.is_current ? [] : [chip("Sign out", async () => {
           await sendBg({ type: "REVOKE_SESSION", id: s.id });
           await refreshSessions();
         })],

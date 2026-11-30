@@ -651,12 +651,23 @@ fn post_login(
         http.post(format!("{base}/api/login")).json(&LoginRequest {
             auth_key_b64: B64.encode(*auth_key),
             totp_code,
-            device_label: Some("Flarepass Desktop".into()),
+            device_label: Some(desktop_device_label()),
             since: Some(since),
         }),
         "Login",
     )?;
     Ok((master, session))
+}
+
+/// Readable name for this computer in Settings → Devices, e.g. "Flarepass · macOS".
+fn desktop_device_label() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    format!("Flarepass · {os}")
 }
 
 #[derive(Serialize)]
@@ -713,6 +724,7 @@ async fn init_vault(
                 auth_key_b64: (*keys.auth_key_b64()).clone(),
                 totp_secret_b32: None,
                 totp_code: None,
+                device_label: Some(desktop_device_label()),
             }),
             "Initialize vault",
         )?;

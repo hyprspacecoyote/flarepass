@@ -11,15 +11,15 @@
       <!-- Unlock Overlay -->
       <section id="unlock-screen" class="unlock-screen">
         <div class="unlock-card">
-          <div class="brand-row">
-            <span class="brand-dot"></span>
-            <h1>Flarepass</h1>
+          <div class="brand unlock-brand">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <span>Flarepass</span>
           </div>
           <div id="quick-unlock-box" class="stack" style="margin-bottom:10px" hidden>
-            <button id="btn-bio-unlock" class="btn-primary" type="button" hidden>Unlock with Touch ID / Biometrics</button>
+            <button id="btn-bio-unlock" class="btn-primary" type="button" hidden>Unlock with Touch ID</button>
             <div id="pin-unlock-row" class="row" hidden>
               <input id="unlock-pin" type="password" placeholder="Quick-Unlock PIN" style="flex:1" />
-              <button id="btn-pin-unlock" class="btn-ghost" type="button">Unlock</button>
+              <button id="btn-pin-unlock" class="btn-secondary" type="button">Unlock</button>
             </div>
             <hr class="divider" />
           </div>
@@ -53,46 +53,44 @@
       <!-- Main 3-Pane Workspace -->
       <div id="workspace" class="workspace" hidden>
         <aside class="sidebar">
-          <div class="sidebar-header">
-            <span class="brand-dot"></span>
-            <span class="brand-title">Flarepass</span>
+          <div class="brand sidebar-brand">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <span>Flarepass</span>
           </div>
+          <button id="btn-new" class="btn-primary new-btn" type="button">New login</button>
           <nav class="nav-group" id="smart-views">
-            <button class="nav-item active" data-view="all">All Items</button>
-            <button class="nav-item" data-view="favorites">Favorites</button>
-            <button class="nav-item" data-view="preferred">Preferred</button>
-            <button class="nav-item" data-view="passkeys">Passkeys</button>
-            <button class="nav-item" data-view="totp">2FA / TOTP</button>
-            <button class="nav-item" data-view="agent_allowed">Agent Allowed</button>
-            <button class="nav-item" data-view="needs_attention">Needs Attention</button>
-            <button class="nav-item" data-view="trash">Trash</button>
+            <button class="nav-item active" data-view="all"><span>All</span><span class="count" data-count-for="all"></span></button>
+            <button class="nav-item" data-view="favorites"><span>Favorites</span><span class="count" data-count-for="favorites"></span></button>
           </nav>
-          <div class="nav-section-label">Tags</div>
-          <div id="tag-list" class="nav-group"></div>
-          <div class="sidebar-footer" style="flex-direction:column;gap:5px">
-            <div class="row">
-              <button id="btn-gen-modal" class="btn-ghost" style="flex:1">Generator</button>
-              <button id="btn-health-modal" class="btn-ghost" style="flex:1">Health</button>
-              <button id="btn-settings-modal" class="btn-ghost" style="flex:1">Settings</button>
-            </div>
-            <div class="row">
-              <button id="btn-sync" class="btn-ghost" style="flex:1">Sync</button>
-              <button id="btn-new" class="btn-primary-sm" style="flex:1">+ New</button>
-              <button id="btn-lock" class="btn-ghost" style="flex:1">Lock</button>
-            </div>
+          <div class="nav-section-label">Categories</div>
+          <nav id="tag-list" class="nav-group"></nav>
+          <div class="nav-section-label">More</div>
+          <nav class="nav-group" id="more-views">
+            <button class="nav-item" data-view="totp"><span>2FA codes</span></button>
+            <button class="nav-item" data-view="passkeys"><span>Passkeys</span></button>
+            <button class="nav-item" data-view="needs_attention"><span>Needs attention</span></button>
+            <button class="nav-item" data-view="trash"><span>Trash</span></button>
+          </nav>
+          <div class="sidebar-footer">
+            <button id="btn-gen-modal" class="icon-btn" type="button"></button>
+            <button id="btn-health-modal" class="icon-btn" type="button"></button>
+            <button id="btn-settings-modal" class="icon-btn" type="button"></button>
+            <span class="footer-spacer"></span>
+            <button id="btn-sync" class="icon-btn" type="button"></button>
+            <button id="btn-lock" class="icon-btn" type="button"></button>
           </div>
         </aside>
 
         <section class="list-pane">
-          <div class="search-bar row">
-            <input id="search-input" type="search" placeholder="Search (⌘K)…" style="flex:1" />
-            <button id="btn-empty-trash" class="btn-ghost danger" hidden>Empty</button>
+          <div class="search-bar">
+            <input id="search-input" type="search" placeholder="Search" />
+            <button id="btn-empty-trash" class="btn-ghost danger" type="button" hidden>Empty trash</button>
           </div>
-          <div id="item-list" class="item-list"></div>
+          <div id="item-list" class="item-list pane-list"></div>
         </section>
 
         <main class="detail-pane" id="detail-pane">
-          <div class="empty-state">Select an item or press ⌘N to create one.</div>
+          <div class="empty-state">No login selected</div>
         </main>
       </div>
 

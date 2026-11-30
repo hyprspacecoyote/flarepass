@@ -322,6 +322,7 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
     public var agentPolicy: AgentPolicy
     public var notes: String?
     public var customFields: [CustomField]?
+    public var icon: String?
     public var trashedAt: String?
     public var lastUsedAt: String?
     public var createdAt: String
@@ -349,6 +350,7 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
         agentPolicy: AgentPolicy = .prompt,
         notes: String? = nil,
         customFields: [CustomField]? = nil,
+        icon: String? = nil,
         trashedAt: String? = nil,
         lastUsedAt: String? = nil,
         createdAt: String,
@@ -375,6 +377,7 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
         self.agentPolicy = agentPolicy
         self.notes = notes
         self.customFields = customFields
+        self.icon = icon
         self.trashedAt = trashedAt
         self.lastUsedAt = lastUsedAt
         self.createdAt = createdAt
@@ -382,7 +385,7 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, type, title, domains, uris, username, password, totp, passkeys, card, identity, attachments, favorite, tags, notes
+        case id, type, title, domains, uris, username, password, totp, passkeys, card, identity, attachments, favorite, tags, notes, icon
         case appIds = "app_ids"
         case passwordHistory = "password_history"
         case sshKey = "ssh_key"
@@ -418,6 +421,7 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
         self.agentPolicy = try c.decodeIfPresent(AgentPolicy.self, forKey: .agentPolicy) ?? .prompt
         self.notes = try c.decodeIfPresent(String.self, forKey: .notes)
         self.customFields = try c.decodeIfPresent([CustomField].self, forKey: .customFields)
+        self.icon = try c.decodeIfPresent(String.self, forKey: .icon)
         self.trashedAt = try c.decodeIfPresent(String.self, forKey: .trashedAt)
         self.lastUsedAt = try c.decodeIfPresent(String.self, forKey: .lastUsedAt)
         self.createdAt = try c.decode(String.self, forKey: .createdAt)

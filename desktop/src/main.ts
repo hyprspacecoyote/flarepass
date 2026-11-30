@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { CATEGORIES, detectCategory } from "../../ui/categories.js";
+import { ITEM_SYMBOLS, iconSvg, itemBadge, monogram, setIcon, type IconName } from "../../ui/components.js";
 
 type ItemType = "login" | "note" | "card" | "api_key" | "identity" | "ssh_key";
 type UriMatchMode = "base_domain" | "host" | "starts_with" | "exact" | "regex" | "never";
@@ -30,6 +32,7 @@ interface VaultItem {
   agent_policy: AgentPolicy;
   notes?: string;
   custom_fields?: CustomField[];
+  icon?: string;
   trashed_at?: string | null;
   created_at: string;
   updated_at: string;
@@ -43,6 +46,11 @@ interface VaultItemSummary {
   username?: string;
   favorite: boolean;
   preferred_for_domain: boolean;
+  tags?: string[];
+  uris?: string[];
+  icon?: string | null;
+  has_totp?: boolean;
+  passkey_count?: number;
   trashed_at?: string | null;
 }
 
@@ -111,13 +119,28 @@ const selectField = <T extends string | number>(
 };
 
 const toggle = (label: string, checked: boolean) => {
-  const input = h("input", { type: "checkbox", checked });
-  return { wrap: h("label", { class: "check-row" }, input, label), input };
+  const input = h("input", { type: "checkbox", class: "switch", checked });
+  return { wrap: h("label", { class: "set-row" }, h("span", { textContent: label }), input), input };
+};
+
+/** Label + control row inside a grouped panel (same look as the extension's settings rows). */
+const formRow = (label: string, control: Node, ...actions: Node[]) =>
+  h("div", { class: "form-row" }, h("span", { class: "label", textContent: label }), control, actions.length ? h("div", { class: "actions" }, ...actions) : h("span"));
+
+const group = (...rows: Array<Node | null | false>) => h("div", { class: "group" }, ...rows.filter((r): r is Node => Boolean(r)));
+
+const sectionEl = (label: string, ...children: Array<Node | null | false>) =>
+  h("section", undefined, h("h3", { class: "section-label", textContent: label }), ...children);
+
+const iconAction = (icon: IconName, label: string, onclick: () => void, cls = "icon-chip") => {
+  const b = h("button", { type: "button", class: cls, onclick });
+  setIcon(b, icon, label);
+  return b;
 };
 
 const section = (title: string, action?: Node, ...body: Node[]) =>
-  h("div", { class: "section-box" },
-    h("div", { class: "row space-between" }, h("span", { class: "section-title", textContent: title }), action),
+  h("section", undefined,
+    h("div", { class: "row space-between" }, h("h3", { class: "section-label", textContent: title }), action),
     ...body,
   );
 
@@ -160,7 +183,7 @@ function closeModal() {
 }
 
 function openModal(title: string | null, ...children: Node[]) {
-  const head = title ? h("div", { class: "row space-between" }, h("strong", { textContent: title }), btn("Close", "btn-ghost", closeModal)) : null;
+  const head = title ? h("div", { class: "modal-head" }, h("h2", { textContent: title }), iconAction("x", "Close", closeModal, "icon-chip")) : null;
   modalCard.replaceChildren(h("div", { class: "stack" }, head, ...children));
   modalBackdrop.hidden = false;
 }
@@ -168,32 +191,67 @@ function openModal(title: string | null, ...children: Node[]) {
 modalBackdrop.onclick = (e) => { if (e.target === modalBackdrop) closeModal(); };
 
 function renderItemRow(s: VaultItemSummary, cls: string, onclick: () => void) {
-  return h("div", { class: cls, onclick },
-    h("div", { class: "item-row-title", textContent: s.title }),
-    h("div", { class: "item-row-sub", textContent: s.username ?? s.domains[0] ?? s.type }),
+  const row = h("div", { class: cls.replace("item-row", "item-card"), onclick, tabIndex: 0 },
+    itemBadge({ title: s.title, icon: s.icon, domains: s.domains, uris: (s.uris ?? []).map((uri) => ({ uri })) }),
+    h("div", { class: "item-meta" },
+      h("div", { class: "item-title", textContent: s.title }),
+      h("div", { class: "item-sub", textContent: s.username || s.domains[0] || s.type }),
+    ),
   );
+  if (s.favorite) {
+    const star = h("span", { class: "icon-chip star on" });
+    setIcon(star, "star", "Favorite");
+    row.append(star);
+  }
+  return row;
 }
+
+/** Folder (first tag) if set, otherwise the detected category. */
+const groupOfSummary = (s: VaultItemSummary) =>
+  s.tags?.[0]?.trim() || detectCategory({ title: s.title, domains: s.domains, uris: (s.uris ?? []).map((uri) => ({ uri })) });
 
 async function refresh(): Promise<void> {
   emptyTrashBtn.hidden = activeView !== "trash";
-  const [items, tags] = await Promise.all([
-    invoke<VaultItemSummary[]>("list_items", { view: activeView, query: searchInput.value, tag: activeTag }),
-    invoke<Array<{ tag: string; count: number }>>("list_tags"),
+  const [items, all] = await Promise.all([
+    invoke<VaultItemSummary[]>("list_items", { view: activeView, query: searchInput.value, tag: null }),
+    invoke<VaultItemSummary[]>("list_items", { view: "all", query: "", tag: null }),
   ]);
 
+  // Sidebar: folders and detected categories with counts, like the extension's filter row.
+  const counts = new Map<string, number>();
+  for (const s of all) counts.set(groupOfSummary(s), (counts.get(groupOfSummary(s)) ?? 0) + 1);
+  const groups = [...counts.keys()].sort((a, b) =>
+    a === "Other" ? 1 : b === "Other" ? -1 : (counts.get(b)! - counts.get(a)!) || a.localeCompare(b));
+  if (activeTag && !counts.has(activeTag)) activeTag = null;
   tagListEl.replaceChildren(
-    ...tags.map((tc) =>
-      btn(`#${tc.tag} (${tc.count})`, `nav-item${activeTag === tc.tag ? " active" : ""}`, () => {
-        activeTag = activeTag === tc.tag ? null : tc.tag;
+    ...groups.map((g) => {
+      const b = h("button", { type: "button", class: `nav-item${activeTag === g ? " active" : ""}` },
+        h("span", { textContent: g }), h("span", { class: "count", textContent: String(counts.get(g)) }));
+      b.onclick = () => {
+        activeTag = activeTag === g ? null : g;
+        if (activeTag) setActiveView("all", false);
         void refresh();
-      }),
-    ),
+      };
+      return b;
+    }),
   );
+  const countFor = (k: string, n: number) => { const el = document.querySelector(`[data-count-for="${k}"]`); if (el) el.textContent = String(n); };
+  countFor("all", all.length);
+  countFor("favorites", all.filter((s) => s.favorite).length);
+  document.querySelectorAll<HTMLButtonElement>("#smart-views .nav-item, #more-views .nav-item").forEach((b) =>
+    b.classList.toggle("active", !activeTag && b.dataset.view === activeView));
+
+  const shown = activeTag ? items.filter((s) => groupOfSummary(s) === activeTag) : items;
   itemListEl.replaceChildren(
-    ...items.map((s) =>
-      renderItemRow(s, `item-row${s.preferred_for_domain ? " preferred" : ""}${s.id === selectedId ? " selected" : ""}`, () => void selectItem(s.id)),
-    ),
+    ...(shown.length
+      ? shown.map((s) => renderItemRow(s, `item-row${s.preferred_for_domain ? " preferred" : ""}${s.id === selectedId ? " selected" : ""}`, () => void selectItem(s.id)))
+      : [h("div", { class: "empty-state", textContent: searchInput.value ? "No matches" : activeView === "trash" ? "Trash is empty" : "Nothing here" })]),
   );
+}
+
+function setActiveView(view: string, clearTag = true) {
+  activeView = view;
+  if (clearTag) activeTag = null;
 }
 
 async function selectItem(id: string) {
@@ -236,113 +294,171 @@ const TYPE_SCHEMAS: Partial<Record<ItemType, { prop: "card" | "identity" | "ssh_
   },
 };
 
+/** Port numbers in an item's addresses (for "Only on port N"). */
+function portsIn(rules: UriRule[]): string[] {
+  const ports = new Set<string>();
+  for (const r of rules) {
+    try {
+      const u = new URL(r.uri.includes("://") ? r.uri : `http://${r.uri}`);
+      if (u.port) ports.add(u.port);
+    } catch { /* not a URL */ }
+  }
+  return [...ports];
+}
+
 async function renderDetail(item: VaultItem): Promise<void> {
   if (totpTimer !== null) { clearInterval(totpTimer); totpTimer = null; }
   detailPane.replaceChildren();
 
-  const titleF = field("Title", item.title);
-  const typeSel = selectField("Type", item.type, ITEM_TYPES, (v) => {
-    item.type = v as ItemType;
-    void renderDetail(item);
-  });
+  const inputEl = (value: string, type = "text", placeholder = "") => h("input", { type, value, placeholder });
+  const titleIn = h("input", { type: "text", class: "title-input", value: item.title, placeholder: "Title" });
+  titleIn.setAttribute("aria-label", "Title");
+  const badgeSlot = h("span");
+  const renderBadge = () => badgeSlot.replaceChildren(itemBadge({ title: titleIn.value || item.title, icon: item.icon, domains: item.domains, uris: item.uris }, "lg"));
+  renderBadge();
+  titleIn.addEventListener("input", renderBadge);
 
-  const userF = field("Username", item.username ?? "");
-  const pwF = field("Password", item.password ?? "", "password");
-  const totpF = field("TOTP Secret (Base32)", item.totp?.secret ?? "");
+  const userIn = inputEl(item.username ?? "", "text", "Username or email");
+  const pwIn = inputEl(item.password ?? "", "password", "Password");
+  const totpIn = inputEl(item.totp?.secret ?? "", "text", "Secret key or otpauth:// link");
   const uriRules: UriRule[] = item.uris?.length
     ? item.uris.map((u) => ({ ...u }))
-    : item.domains.map((d) => ({ uri: d, match_mode: "base_domain" }));
+    : item.domains.map((d) => ({ uri: d, match_mode: "base_domain" as UriMatchMode }));
+  const customFields: CustomField[] = (item.custom_fields ?? []).map((f) => ({ ...f }));
+  const isLogin = item.type === "login" || item.type === "api_key";
 
-  const form = h("form", { class: "stack" }, h("div", { class: "grid-2" }, titleF.wrap, typeSel.wrap));
+  const head = h("div", { class: "detail-head" }, badgeSlot, titleIn);
 
-  if (item.type === "login" || item.type === "api_key") {
-    const pwBtns = h("div", { class: "row" },
-      btn("Generate", "btn-ghost", async () => {
-        const gen = await invoke<{ value: string }>("generate_secret", { mode: "password" });
-        pwF.input.value = gen.value;
-        pwF.input.type = "text";
-      }),
-      btn("Copy PW", "btn-ghost", () => { if (pwF.input.value) void copySecret(pwF.input.value, "Password copied (concealed)"); }),
-    );
-    form.append(h("div", { class: "grid-2" }, userF.wrap, h("div", { class: "stack" }, pwF.wrap, pwBtns)));
+  const sections: Node[] = [head];
 
-    // Per-URI match rules
-    const uriList = h("div", { class: "stack" });
-    const renderUris = () => uriList.replaceChildren(
-      ...uriRules.map((rule, idx) => {
-        const inp = h("input", { type: "text", value: rule.uri, placeholder: "https://192.168.1.50:8096 or github.com", style: "flex:1", oninput: () => { rule.uri = inp.value; } });
-        const sel = h("select", { onchange: () => { rule.match_mode = sel.value as UriMatchMode; } },
-          ...URI_MODES.map(([m, ml]) => h("option", { value: m, textContent: ml, selected: rule.match_mode === m })),
-        );
-        return h("div", { class: "row" }, inp, sel, btn("×", "btn-ghost", () => { uriRules.splice(idx, 1); renderUris(); }));
-      }),
-    );
-    renderUris();
-    form.append(section("URIs & Match Rules", btn("+ URI", "btn-ghost", () => { uriRules.push({ uri: "", match_mode: "base_domain" }); renderUris(); }), uriList), totpF.wrap);
-
-    // Live Ente-style TOTP box
+  // Login: username, password, 2FA code, websites
+  if (isLogin) {
+    const reveal = iconAction("eye", "Show password", () => { pwIn.type = pwIn.type === "password" ? "text" : "password"; });
+    const genPw = iconAction("wand", "Generate password", async () => {
+      const gen = await invoke<{ value: string }>("generate_secret", { mode: "password" });
+      pwIn.value = gen.value;
+      pwIn.type = "text";
+    });
+    const rows: Array<Node | null> = [
+      formRow("Username", userIn, iconAction("copy", "Copy username", () => void copySecret(userIn.value, "Username copied"))),
+      formRow("Password", pwIn, reveal, genPw, iconAction("copy", "Copy password", () => { if (pwIn.value) void copySecret(pwIn.value, "Password copied"); })),
+    ];
     if (item.totp) {
-      const codeEl = h("span", { class: "totp-code mono" });
-      const nextEl = h("span", { class: "item-row-sub mono" });
-      const copyTotp = btn("Copy 2FA", "btn-ghost", () => {});
+      const codeEl = h("span", { class: "totp-value" });
+      const metaEl = h("span", { class: "totp-meta" });
+      const copyTotp = iconAction("copy", "Copy 2FA code", () => {});
       const updateTotp = async () => {
         try {
-          const t = await invoke<TotpResponse>("get_totp", { id: item.id });
-          codeEl.textContent = `${t.code} (${t.remaining_seconds}s)`;
-          nextEl.textContent = t.rolled_over ? `→ copying next: ${t.next_code}` : `next: ${t.next_code}`;
-          copyTotp.onclick = () => void copySecret(t.effective_code, t.rolled_over ? `Copied next 2FA (${t.next_code})` : "2FA copied");
+          const tt = await invoke<TotpResponse>("get_totp", { id: item.id });
+          codeEl.textContent = tt.code;
+          metaEl.textContent = tt.rolled_over ? ` next ${tt.next_code}` : ` ${tt.remaining_seconds}s`;
+          copyTotp.onclick = () => void copySecret(tt.effective_code, tt.rolled_over ? "Next 2FA code copied" : "2FA code copied");
         } catch {
-          codeEl.textContent = "Invalid TOTP";
+          codeEl.textContent = "—";
         }
       };
       void updateTotp();
       totpTimer = window.setInterval(() => void updateTotp(), 1000);
-      form.append(h("div", { class: "totp-box" }, codeEl, nextEl, copyTotp));
+      rows.push(formRow("2FA code", h("div", undefined, codeEl, metaEl), copyTotp));
     }
+    sections.push(sectionEl("Login", group(...rows)));
 
-    // Password history
-    if (item.password_history?.length) {
-      form.append(section(`Password History (${item.password_history.length})`, undefined,
-        ...item.password_history.slice(0, 5).map((entry) =>
-          h("div", { class: "row space-between" },
-            h("span", { class: "item-row-sub mono", textContent: `${entry.changed_at.slice(0, 10)} · ••••••••` }),
-            btn("Copy", "btn-ghost", () => void copySecret(entry.password, "Historical password copied")),
-          ),
-        ),
-      ));
-    }
+    const uriList = h("div", { class: "group" });
+    const renderUris = () => uriList.replaceChildren(
+      ...uriRules.map((rule, idx) => {
+        const inp = h("input", { type: "text", value: rule.uri, placeholder: "github.com or 192.168.1.50:8096", oninput: () => { rule.uri = inp.value; renderPorts(); } });
+        return h("div", { class: "form-row" }, h("span", { class: "label", textContent: idx === 0 ? "Website" : "" }), inp,
+          h("div", { class: "actions" }, iconAction("x", "Remove website", () => { uriRules.splice(idx, 1); renderUris(); renderPorts(); })));
+      }),
+      h("div", { class: "form-row" }, h("span"), h("span"), h("div", { class: "actions" },
+        btn("Add website", "btn-ghost", () => { uriRules.push({ uri: "", match_mode: "base_domain" }); renderUris(); }))),
+    );
+    renderUris();
+    sections.push(sectionEl("Websites", uriList));
   }
 
-  // Schema-driven type editors (Card, Identity, SSH Key)
+  // Type-specific fields (card, identity, SSH key)
   const schema = TYPE_SCHEMAS[item.type];
   const schemaInputs: Record<string, HTMLInputElement> = {};
   if (schema) {
     const src = item[schema.prop] ?? {};
-    const wraps = schema.fields.map(([k, lbl, t, ph]) => {
-      const f = field(lbl, src[k] ?? "", t, ph);
-      schemaInputs[k] = f.input;
-      return f.wrap;
-    });
-    form.append(schema.grid ? h("div", { class: "grid-2" }, ...wraps) : h("div", { class: "stack" }, ...wraps));
+    sections.push(sectionEl(ITEM_TYPES.find(([v]) => v === item.type)?.[1] ?? "Details", group(
+      ...schema.fields.map(([k, lbl, ty, ph]) => {
+        const inp = inputEl(src[k] ?? "", ty ?? "text", ph ?? "");
+        schemaInputs[k] = inp;
+        return formRow(lbl, inp);
+      }),
+    )));
   }
 
-  // Custom fields
-  const customFields: CustomField[] = (item.custom_fields ?? []).map((f) => ({ ...f }));
-  const cfList = h("div", { class: "stack" });
-  const renderCf = () => cfList.replaceChildren(
-    ...customFields.map((f, idx) => {
-      const l = h("input", { placeholder: "Field name", value: f.label, style: "flex:1", oninput: () => { f.label = l.value; } });
-      const v = h("input", { type: f.hidden ? "password" : "text", placeholder: "Value", value: f.value, style: "flex:1", oninput: () => { f.value = v.value; } });
-      const hid = h("input", { type: "checkbox", checked: f.hidden, title: "Hidden", onchange: () => { f.hidden = hid.checked; v.type = f.hidden ? "password" : "text"; } });
-      return h("div", { class: "row" }, l, v, hid, btn("×", "btn-ghost", () => { customFields.splice(idx, 1); renderCf(); }));
+  // Organize: favorite, icon, folder, port scope (same controls as the extension's login sheet)
+  const favT = toggle("Favorite", item.favorite);
+  const iconWrap = h("div", { class: "icon-choices" });
+  iconWrap.setAttribute("role", "group");
+  iconWrap.setAttribute("aria-label", "Icon");
+  let chosenIcon: string | undefined = item.icon;
+  const renderIcons = () => iconWrap.replaceChildren(
+    ...[[undefined, "Monogram"], ["site", "Site icon"], ...ITEM_SYMBOLS.map((s) => [s, s])].map(([value, label]) => {
+      const b = h("button", { type: "button", class: `icon-choice${chosenIcon === value ? " active" : ""}`, title: String(label) });
+      b.setAttribute("aria-label", String(label));
+      if (value === undefined) b.append(h("span", { class: "mono-text", textContent: monogram(titleIn.value || item.title) }));
+      else b.innerHTML = iconSvg((value === "site" ? "globe" : value) as IconName);
+      b.onclick = () => { chosenIcon = value; item.icon = value; renderIcons(); renderBadge(); };
+      return b;
     }),
   );
-  renderCf();
-  form.append(section("Custom Fields", btn("+ Field", "btn-ghost", () => { customFields.push({ label: "", value: "", hidden: false }); renderCf(); }), cfList));
+  renderIcons();
+  const folderSel = h("select") as HTMLSelectElement;
+  const knownFolders = [...new Set((await invoke<Array<{ tag: string; count: number }>>("list_tags")).map((tg) => tg.tag))];
+  const currentFolder = item.tags?.[0]?.trim() || "";
+  const detected = detectCategory({ title: item.title, domains: item.domains, uris: item.uris });
+  const opt = (value: string, label: string) => h("option", { value, textContent: label, selected: value === currentFolder });
+  folderSel.replaceChildren(opt("", `Automatic · ${detected}`), ...[...new Set([...CATEGORIES, ...knownFolders])].map((f) => opt(f, f)), opt("__new", "New folder…"));
+  const newFolderIn = h("input", { type: "text", placeholder: "Folder name", maxLength: 40 });
+  const newFolderRow = formRow("New folder", newFolderIn);
+  newFolderRow.hidden = true;
+  folderSel.onchange = () => { newFolderRow.hidden = folderSel.value !== "__new"; if (!newFolderRow.hidden) newFolderIn.focus(); };
+  const portT = toggle("Only on this port", uriRules.some((r) => r.match_mode === "host"));
+  const portRow = portT.wrap;
+  const renderPorts = () => {
+    const ports = portsIn(uriRules);
+    portRow.hidden = !isLogin || ports.length === 0;
+    (portRow.firstChild as HTMLElement).textContent = `Only on port ${ports.join(", ")}`;
+  };
+  renderPorts();
+  sections.push(sectionEl("Organize", group(
+    favT.wrap,
+    h("div", { class: "set-row icon-row" }, h("span", { textContent: "Icon" }), iconWrap),
+    formRow("Folder", folderSel),
+    newFolderRow,
+    portRow,
+  )));
 
-  // Encrypted Attachments
+  // Notes
+  const notesArea = h("textarea", { rows: 4, value: item.notes ?? "", placeholder: "Notes" });
+  sections.push(sectionEl("Notes", h("div", { class: "group" }, h("div", { class: "form-row stacked" }, notesArea))));
+
+  // More: rarely changed settings, folded away
+  const typeSel = h("select", { onchange: () => { item.type = typeSel.value as ItemType; void renderDetail(item); } },
+    ...ITEM_TYPES.map(([v, l]) => h("option", { value: v, textContent: l, selected: v === item.type })));
+  const policySel = h("select", undefined,
+    ...([["prompt", "Ask each time"], ["allow", "Allow"], ["deny", "Never"]] as const).map(([v, l]) => h("option", { value: v, textContent: l, selected: v === item.agent_policy })));
+  const prefT = toggle("Preferred login for this site", item.preferred_for_domain);
+  const cfList = h("div", { class: "group" });
+  const renderCf = () => cfList.replaceChildren(
+    ...customFields.map((f, idx) => {
+      const l = h("input", { placeholder: "Name", value: f.label, oninput: () => { f.label = l.value; } });
+      const v = h("input", { type: f.hidden ? "password" : "text", placeholder: "Value", value: f.value, oninput: () => { f.value = v.value; } });
+      return h("div", { class: "form-row" }, l, v, h("div", { class: "actions" },
+        iconAction("eye", f.hidden ? "Show" : "Hide", () => { f.hidden = !f.hidden; v.type = f.hidden ? "password" : "text"; }),
+        iconAction("x", "Remove field", () => { customFields.splice(idx, 1); renderCf(); })));
+    }),
+    h("div", { class: "form-row" }, h("span"), h("span"), h("div", { class: "actions" },
+      btn("Add field", "btn-ghost", () => { customFields.push({ label: "", value: "", hidden: false }); renderCf(); }))),
+  );
+  renderCf();
   const attInput = h("input", {
-    type: "file", style: "max-width:170px",
+    type: "file",
     onchange: async () => {
       const file = attInput.files?.[0];
       if (!file) return;
@@ -350,81 +466,87 @@ async function renderDetail(item: VaultItem): Promise<void> {
       let bin = "";
       for (const b of bytes) bin += String.fromCharCode(b);
       await invoke("upload_attachment", { itemId: item.id, filename: file.name, mimeType: file.type || "application/octet-stream", dataB64: btoa(bin) });
-      toast(`Uploaded ${file.name}`);
+      toast(`Attached ${file.name}`);
       await selectItem(item.id);
     },
   });
-  form.append(section(`Encrypted Attachments (${item.attachments?.length ?? 0})`, attInput,
-    ...(item.attachments ?? []).map((att) =>
-      h("div", { class: "row space-between" },
-        h("span", { class: "item-row-sub mono", textContent: `${att.filename} (${Math.ceil(att.size_bytes / 1024)} KB)` }),
-        h("div", { class: "row" },
-          btn("Download", "btn-ghost", async () => {
-            const b64 = await invoke<string>("download_attachment", { itemId: item.id, attId: att.id });
-            const blob = new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], { type: "application/octet-stream" });
-            const url = URL.createObjectURL(blob);
-            h("a", { href: url, download: att.filename }).click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-          }),
-          btn("×", "btn-ghost danger", async () => {
-            await invoke("delete_attachment", { itemId: item.id, attId: att.id });
-            await selectItem(item.id);
-          }),
-        ),
+  const attachments = group(
+    ...(item.attachments ?? []).map((att) => formRow(att.filename, h("span", { class: "totp-meta", textContent: `${Math.ceil(att.size_bytes / 1024)} KB` }),
+      iconAction("copy", "Save a copy", async () => {
+        const b64 = await invoke<string>("download_attachment", { itemId: item.id, attId: att.id });
+        const blob = new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        h("a", { href: url, download: att.filename }).click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }),
+      iconAction("x", "Delete attachment", async () => { await invoke("delete_attachment", { itemId: item.id, attId: att.id }); await selectItem(item.id); }))),
+    h("div", { class: "form-row" }, h("span"), h("span"), h("div", { class: "actions" }, h("label", { class: "btn-ghost file-btn" }, "Attach file", attInput))),
+  );
+  const historyRows = (item.password_history ?? []).slice(0, 5).map((entry) =>
+    formRow(entry.changed_at.slice(0, 10), h("span", { class: "totp-meta", textContent: "••••••••" }),
+      iconAction("copy", "Copy old password", () => void copySecret(entry.password, "Old password copied"))));
+  const more = h("details", { class: "disclosure" },
+    h("summary", { class: "section-label", textContent: "More" }),
+    h("div", { class: "stack-lg" },
+      group(
+        formRow("Type", typeSel),
+        isLogin ? formRow("2FA secret", totpIn) : null,
+        formRow("AI agent access", policySel),
+        isLogin ? prefT.wrap : null,
       ),
+      sectionEl("Custom fields", cfList),
+      sectionEl("Attachments", attachments),
+      historyRows.length ? sectionEl("Password history", group(...historyRows)) : null,
     ),
-  ));
+  );
+  sections.push(more);
 
-  // Tags, Notes, Policy, Flags
-  const tagsF = field("Tags (comma-separated)", (item.tags ?? []).join(", "));
-  const notesArea = h("textarea", { rows: 3, value: item.notes ?? "" });
-  const policySel = selectField("Agent MCP Policy", item.agent_policy, [["prompt", "prompt"], ["allow", "allow"], ["deny", "deny"]]);
-  const favT = toggle("Favorite", item.favorite);
-  const prefT = toggle("Preferred for site", item.preferred_for_domain);
-
-  const runItemAction = async (cmd: string, msg: string, empty: string) => {
+  const runItemAction = async (cmd: string, msg: string) => {
     await invoke(cmd, { id: item.id });
     toast(msg);
-    detailPane.replaceChildren(h("div", { class: "empty-state", textContent: empty }));
+    selectedId = null;
+    detailPane.replaceChildren(h("div", { class: "pane-empty", textContent: "No login selected" }));
     await refresh();
   };
-  const rightBtns = item.trashed_at
-    ? [
-        btn("Restore", "btn-ghost", () => void runItemAction("restore_item", "Restored from Trash", "Item restored.")),
-        btn("Delete Permanently", "btn-ghost danger", () => void runItemAction("delete_item_permanently", "Permanently deleted", "Deleted.")),
-      ]
-    : [btn("Move to Trash", "btn-ghost danger", () => void runItemAction("trash_item", "Moved to Trash", "Moved to Trash."))];
+  const saveBtn = btn("Save", "btn-primary", () => {}, "submit");
+  const sideBtns = item.trashed_at
+    ? [btn("Restore", "btn-secondary", () => void runItemAction("restore_item", "Restored")),
+       btn("Delete forever", "btn-ghost danger", () => void runItemAction("delete_item_permanently", "Deleted"))]
+    : [btn("Move to trash", "btn-ghost danger", () => void runItemAction("trash_item", "Moved to trash"))];
+  sections.push(h("div", { class: "detail-actions" }, saveBtn, h("div", { class: "row" }, ...sideBtns)));
 
-  form.append(
-    tagsF.wrap,
-    h("label", { class: "field" }, h("span", { textContent: "Notes" }), notesArea),
-    policySel.wrap,
-    h("div", { class: "row" }, favT.wrap, prefT.wrap),
-    h("div", { class: "row space-between" }, btn("Save Changes", "btn-primary", () => {}, "submit"), h("div", { class: "row" }, ...rightBtns)),
-  );
-
+  const form = h("form", { class: "detail" }, ...sections);
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const cleanedUris = uriRules.filter((u) => u.uri.trim().length > 0);
+    const cleanedUris = uriRules.filter((u) => u.uri.trim().length > 0).map((u) => {
+      // "Only on this port" applies to addresses that have a port; others keep their rule.
+      if (!portsIn([u]).length || !(u.match_mode === "base_domain" || u.match_mode === "host")) return u;
+      return { ...u, match_mode: (portT.input.checked ? "host" : "base_domain") as UriMatchMode };
+    });
     const domains = cleanedUris.map((u) => u.uri.replace(/^https?:\/\//i, "").split("/")[0]?.split(":")[0] ?? "").filter(Boolean);
+    let folder = folderSel.value === "__new" ? newFolderIn.value.trim() : folderSel.value;
+    folder = folder.slice(0, 40);
+    const otherTags = (item.tags ?? []).slice(currentFolder ? 1 : 0).filter((tg) => tg !== folder);
     const updated: VaultItem = {
       ...item,
-      type: typeSel.sel.value as ItemType,
-      title: titleF.input.value.trim() || "Untitled",
+      type: typeSel.value as ItemType,
+      title: titleIn.value.trim() || "Untitled",
       domains,
       uris: cleanedUris,
-      username: userF.input.value.trim() || undefined,
-      password: pwF.input.value || undefined,
-      totp: totpF.input.value.trim()
-        ? { ...(item.totp ?? { digits: 6, period: 30, algorithm: "SHA1" }), secret: totpF.input.value.trim() }
+      username: userIn.value.trim() || undefined,
+      password: pwIn.value || undefined,
+      totp: totpIn.value.trim()
+        ? { ...(item.totp ?? { digits: 6, period: 30, algorithm: "SHA1" }), secret: totpIn.value.trim() }
         : undefined,
       custom_fields: customFields.filter((f) => f.label.trim().length > 0),
-      tags: tagsF.input.value.split(",").map((s) => s.trim()).filter(Boolean),
+      tags: folder ? [folder, ...otherTags] : otherTags,
       notes: notesArea.value.trim() || undefined,
-      agent_policy: policySel.sel.value as AgentPolicy,
+      agent_policy: policySel.value as AgentPolicy,
       favorite: favT.input.checked,
       preferred_for_domain: prefT.input.checked,
+      icon: chosenIcon,
     };
+    if (!updated.icon) delete updated.icon;
     if (schema) {
       const nextObj: Record<string, string | undefined> = { ...(item[schema.prop] ?? {}) };
       for (const [k] of schema.fields) nextObj[k] = schemaInputs[k]?.value.trim() || undefined;
@@ -443,62 +565,71 @@ async function renderDetail(item: VaultItem): Promise<void> {
 async function openGeneratorModal() {
   let mode: "password" | "passphrase" = "password";
   let lastVal = "";
-  const entSpan = h("span", { class: "item-row-sub mono", style: "margin-left:auto" });
-  const outCode = h("code", { class: "mono", style: "word-break:break-all" });
-  const lenF = field("Length (6-128)", "20", "number");
-  const wordsF = field("Words (3-12)", "5", "number");
-  const sepF = field("Separator", "-");
-  const unambigT = toggle("Exclude ambiguous (0/O/l/1)", false);
-  const optsWrap = h("div", { class: "stack" });
-  const histList = h("div", { class: "stack" });
+  const entSpan = h("span", { class: "totp-meta", style: "margin-left:auto" });
+  const outCode = h("code", { class: "gen-output" });
+  const lenIn = h("input", { type: "range", min: "8", max: "64", value: "20" });
+  const lenVal = h("span", { class: "totp-meta", textContent: "20" });
+  const wordsIn = h("input", { type: "range", min: "3", max: "10", value: "5" });
+  const wordsVal = h("span", { class: "totp-meta", textContent: "5" });
+  const sepIn = h("input", { type: "text", value: "-", maxLength: 3, style: "width:60px" });
+  const unambigT = toggle("Avoid look-alike characters", false);
+  const optsWrap = h("div", { class: "group" });
+  const histList = h("div", { class: "item-list" });
 
   const renderHistory = async () => {
     const hist = await invoke<Array<{ value: string }>>("get_generator_history");
     histList.replaceChildren(
       ...hist.slice(0, 8).map((e) =>
-        h("div", { class: "row space-between" },
-          h("span", { class: "item-row-sub mono", style: "overflow:hidden;text-overflow:ellipsis", textContent: e.value }),
-          btn("Copy", "btn-ghost", () => void copySecret(e.value, "Copied from history")),
+        h("div", { class: "item-card" },
+          h("div", { class: "item-meta" }, h("div", { class: "item-sub", textContent: e.value })),
+          iconAction("copy", "Copy", () => void copySecret(e.value, "Copied")),
         ),
       ),
     );
   };
 
   const run = async () => {
+    lenVal.textContent = lenIn.value;
+    wordsVal.textContent = wordsIn.value;
     const res = await invoke<{ value: string; entropy_bits: number; score: number }>("generate_secret", {
       mode,
       passwordOpts: mode === "password"
-        ? { length: Number(lenF.input.value) || 20, uppercase: true, lowercase: true, digits: true, symbols: true, min_digits: 2, min_symbols: 2, exclude_ambiguous: unambigT.input.checked }
+        ? { length: Number(lenIn.value) || 20, uppercase: true, lowercase: true, digits: true, symbols: true, min_digits: 2, min_symbols: 2, exclude_ambiguous: unambigT.input.checked }
         : null,
       passphraseOpts: mode === "passphrase"
-        ? { word_count: Number(wordsF.input.value) || 5, separator: sepF.input.value, capitalize: true, include_number: true }
+        ? { word_count: Number(wordsIn.value) || 5, separator: sepIn.value, capitalize: true, include_number: true }
         : null,
     });
     lastVal = res.value;
     outCode.textContent = res.value;
-    entSpan.textContent = `${res.entropy_bits} bits · ${res.score}/4`;
+    entSpan.textContent = `${Math.round(res.entropy_bits)} bits`;
     await renderHistory();
   };
+  lenIn.oninput = wordsIn.oninput = sepIn.oninput = () => void run();
+  unambigT.input.onchange = () => void run();
 
+  const pwBtn = btn("Password", "active", () => setMode("password"));
+  const phBtn = btn("Passphrase", "", () => setMode("passphrase"));
   const setMode = (next: "password" | "passphrase") => {
     mode = next;
-    pwBtn.className = next === "password" ? "btn-primary-sm" : "btn-ghost";
-    phBtn.className = next === "passphrase" ? "btn-primary-sm" : "btn-ghost";
-    optsWrap.replaceChildren(...(next === "password" ? [lenF.wrap, unambigT.wrap] : [wordsF.wrap, sepF.wrap]));
+    pwBtn.classList.toggle("active", next === "password");
+    phBtn.classList.toggle("active", next === "passphrase");
+    optsWrap.replaceChildren(...(next === "password"
+      ? [formRow("Length", lenIn, lenVal), unambigT.wrap]
+      : [formRow("Words", wordsIn, wordsVal), formRow("Separator", sepIn)]));
     void run();
   };
-  const pwBtn = btn("Password", "btn-primary-sm", () => setMode("password"));
-  const phBtn = btn("Passphrase", "btn-ghost", () => setMode("passphrase"));
 
-  openModal("Password & Passphrase Generator",
-    h("div", { class: "row" }, pwBtn, phBtn, entSpan),
-    h("div", { class: "section-box" }, outCode, h("div", { class: "row" },
-      btn("Regenerate", "btn-ghost", () => void run()),
-      btn("Copy", "btn-primary-sm", () => void copySecret(lastVal, "Copied (concealed)")),
-    )),
+  openModal("Generator",
+    h("div", { class: "row" }, h("div", { class: "segmented" }, pwBtn, phBtn), entSpan),
+    h("div", { class: "group" }, h("div", { class: "form-row stacked" }, outCode,
+      h("div", { class: "row space-between" },
+        iconAction("sync", "New password", () => void run(), "icon-btn"),
+        btn("Copy", "btn-primary", () => void copySecret(lastVal, "Copied")),
+      ))),
     optsWrap,
     h("div", { class: "row space-between" },
-      h("span", { class: "section-title", textContent: "Recent History" }),
+      h("h3", { class: "section-label", textContent: "Recent" }),
       btn("Clear", "btn-ghost", async () => { await invoke("clear_generator_history"); await renderHistory(); }),
     ),
     histList,
@@ -508,29 +639,33 @@ async function openGeneratorModal() {
 
 async function openHealthModal() {
   const report = await invoke<{ weak_password_ids: string[]; reused_password_groups: string[][]; no_2fa_ids: string[] }>("get_health");
-  const breachedEl = h("strong", { textContent: "—" });
-  const tile = (val: string | Node, lbl: string) =>
-    h("div", { class: "stat-tile" }, typeof val === "string" ? h("strong", { textContent: val }) : val, h("span", { textContent: lbl }));
-  const statusEl = h("p", { class: "item-row-sub mono" });
-  const hibpBtn = btn("Check Breaches (HIBP k-Anonymity)", "btn-primary", async () => {
+  const tile = (n: number | null, lbl: string, tone: "warn" | "bad") => {
+    const v = h("span", { textContent: n === null ? "—" : String(n) });
+    const box = h("div", { class: `stat-box${n === 0 ? " zero" : n ? ` ${tone}` : ""}` }, v, h("small", { textContent: lbl }));
+    return { box, v };
+  };
+  const breached = tile(null, "Breached", "bad");
+  const statusEl = h("p", { class: "status-text" });
+  const hibpBtn = btn("Check for breached passwords", "btn-primary", async () => {
     hibpBtn.disabled = true;
-    statusEl.textContent = "Checking 5-char SHA-1 prefixes…";
+    statusEl.textContent = "Checking…";
     try {
       const count = Object.keys(await invoke<Record<string, number>>("check_breaches_hibp")).length;
-      breachedEl.textContent = String(count);
-      statusEl.textContent = count === 0 ? "0 breached passwords found." : `${count} password(s) found in known breaches.`;
+      breached.v.textContent = String(count);
+      breached.box.className = `stat-box ${count ? "bad" : "zero"}`;
+      statusEl.textContent = count === 0 ? "No breached passwords found." : `${count} password${count === 1 ? "" : "s"} found in known breaches.`;
     } catch (err) {
       statusEl.textContent = String(err);
     } finally {
       hibpBtn.disabled = false;
     }
   });
-  openModal("Vault Health",
+  openModal("Health",
     h("div", { class: "health-stats" },
-      tile(String(report.weak_password_ids.length), "Weak"),
-      tile(String(report.reused_password_groups.flat().length), "Reused"),
-      tile(String(report.no_2fa_ids.length), "No 2FA"),
-      tile(breachedEl, "Breached"),
+      tile(report.weak_password_ids.length, "Weak", "warn").box,
+      tile(report.reused_password_groups.flat().length, "Reused", "warn").box,
+      tile(report.no_2fa_ids.length, "No 2FA", "warn").box,
+      breached.box,
     ),
     hibpBtn,
     statusEl,
@@ -540,44 +675,53 @@ async function openHealthModal() {
 async function openSettingsModal() {
   const s = await invoke<DesktopSettings>("get_settings");
   currentSettings = s;
-  const lockSel = selectField("Auto-Lock Timeout", s.auto_lock_minutes, [[1, "1 minute"], [5, "5 minutes"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [240, "4 hours"], [0, "Until quit"]]);
-  const clipSel = selectField("Clipboard Auto-Clear", s.clipboard_clear_seconds, [[10, "10 seconds"], [30, "30 seconds"], [60, "60 seconds"], [120, "2 minutes"], [0, "Disabled"]]);
-  const totpSel = selectField("TOTP Smart Rollover (Ente-style)", s.totp_rollover_seconds, [[5, "5 seconds (next code)"], [3, "3 seconds"], [8, "8 seconds"], [0, "Disabled"]]);
-  const toggles = {
-    biometric_unlock_enabled: toggle("Touch ID / Biometric unlock", s.biometric_unlock_enabled),
-    lock_on_sleep: toggle("Lock on OS sleep / lid close", s.lock_on_sleep),
-    lock_on_screen_lock: toggle("Lock on OS screen lock", s.lock_on_screen_lock),
-    concealed_clipboard_enabled: toggle("Concealed clipboard (hide from Raycast/Win+V)", s.concealed_clipboard_enabled),
-    quick_access_enabled: toggle("Quick-Access palette (⌘⇧Space)", s.quick_access_enabled),
-    pin_require_master_on_restart: toggle("PIN requires master password after restart", s.pin_require_master_on_restart),
+  // Changes apply immediately, like the browser extension's settings.
+  const save = async (patch: Partial<DesktopSettings>) => {
+    Object.assign(s, patch);
+    currentSettings = await invoke<DesktopSettings>("update_settings", { settings: s });
   };
-  const pinInput = h("input", { type: "password", placeholder: "Set Quick-Unlock PIN (4+ chars)", style: "flex:1" });
-  const pinRow = h("div", { class: "row" }, pinInput,
-    btn("Set PIN", "btn-ghost", async () => {
-      try {
-        await invoke("setup_pin", { pin: pinInput.value });
-        s.pin_unlock_enabled = true;
-        pinInput.value = "";
-        toast("Quick-Unlock PIN enabled");
-      } catch (err) { toast(String(err)); }
+  const selRow = <T extends number>(label: string, key: keyof DesktopSettings, options: ReadonlyArray<readonly [T, string]>) => {
+    const sel = h("select", { onchange: () => void save({ [key]: Number(sel.value) } as Partial<DesktopSettings>) },
+      ...options.map(([v, l]) => h("option", { value: String(v), textContent: l, selected: v === s[key] })));
+    return h("label", { class: "set-row" }, h("span", { textContent: label }), sel);
+  };
+  const switchRow = (label: string, key: keyof DesktopSettings) => {
+    const tg = toggle(label, Boolean(s[key]));
+    tg.input.onchange = () => void save({ [key]: tg.input.checked } as Partial<DesktopSettings>).catch((err) => {
+      tg.input.checked = !tg.input.checked;
+      toast(String(err));
+    });
+    return tg.wrap;
+  };
+
+  const pinInput = h("input", { type: "password", placeholder: "Quick-unlock PIN" });
+  const pinRow = h("div", { class: "set-row" }, pinInput,
+    btn("Set", "btn-secondary", async () => {
+      try { await invoke("setup_pin", { pin: pinInput.value }); s.pin_unlock_enabled = true; pinInput.value = ""; toast("PIN set"); }
+      catch (err) { toast(String(err)); }
     }),
-    btn("Disable PIN", "btn-ghost", async () => {
-      await invoke("clear_pin");
-      s.pin_unlock_enabled = false;
-      toast("PIN disabled");
-    }),
+    btn("Remove", "btn-ghost", async () => { await invoke("clear_pin"); s.pin_unlock_enabled = false; toast("PIN removed"); }),
   );
-  const sessionsList = h("div", { class: "stack" });
+
+  const sessionsList = h("div", { class: "item-list" });
+  const revokeOthers = btn("Sign out other devices", "btn-ghost danger", async () => {
+    const n = await invoke<number>("revoke_other_sessions");
+    toast(`Signed out ${n} device${n === 1 ? "" : "s"}`);
+    await loadSessions();
+  });
   const loadSessions = async () => {
     try {
       const list = await invoke<Array<{ id: string; device_label: string; created_at: number; is_current: boolean }>>("list_sessions");
+      list.sort((a, b) => Number(b.is_current) - Number(a.is_current));
+      revokeOthers.hidden = list.length <= 1;
       sessionsList.replaceChildren(
         ...list.map((sess) =>
-          h("div", { class: "row" },
-            h("span", { style: "flex:1;font-size:12px", textContent: `${sess.device_label}${sess.is_current ? " (This device)" : ""} · ${new Date(sess.created_at * 1000).toLocaleDateString()}` }),
-            ...(sess.is_current ? [] : [btn("Revoke", "btn-ghost", async () => {
+          h("div", { class: "item-card" },
+            h("div", { class: "item-meta" },
+              h("div", { class: "item-title", textContent: sess.is_current ? `${sess.device_label} · this device` : sess.device_label }),
+              h("div", { class: "item-sub", textContent: new Date(sess.created_at * 1000).toLocaleDateString() })),
+            ...(sess.is_current ? [] : [btn("Sign out", "btn-ghost danger", async () => {
               await invoke("revoke_session", { sessionId: sess.id });
-              toast("Session revoked");
               await loadSessions();
             })]),
           ),
@@ -587,103 +731,81 @@ async function openSettingsModal() {
   };
   void loadSessions();
 
-  const bwFile = h("input", { type: "file", accept: ".json", style: "display:none", onchange: async () => {
-    const f = bwFile.files?.[0]; if (!f) return;
-    try { const n = await invoke<number>("import_bitwarden", { json: await f.text() }); toast(`Imported ${n} Bitwarden items`); await refresh(); }
-    catch (err) { toast(String(err)); }
-  } });
-  const enteFile = h("input", { type: "file", accept: ".txt", style: "display:none", onchange: async () => {
-    const f = enteFile.files?.[0]; if (!f) return;
-    try { toast(await invoke<string>("import_ente", { text: await f.text() })); await refresh(); }
-    catch (err) { toast(String(err)); }
-  } });
-  const backupRow = h("div", { class: "row" },
-    btn("Export Encrypted Backup", "btn-ghost", async () => {
-      try {
-        const json = await invoke<string>("export_backup");
-        const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
-        const a = h("a", { href: url, download: `flarepass-backup-${new Date().toISOString().slice(0, 10)}.json` });
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        toast("Encrypted backup downloaded");
-      } catch (err) { toast(String(err)); }
-    }),
-    btn("Import Bitwarden", "btn-ghost", () => bwFile.click()),
-    btn("Import Ente", "btn-ghost", () => enteFile.click()),
-    bwFile, enteFile,
+  const fileBtn = (label: string, accept: string, onfile: (f: File) => Promise<void>) => {
+    const input = h("input", { type: "file", accept, onchange: () => { const f = input.files?.[0]; if (f) void onfile(f).catch((err) => toast(String(err))); } });
+    return h("label", { class: "btn-secondary file-btn" }, label, input);
+  };
+  const importGrid = h("div", { class: "grid-2" },
+    fileBtn("Bitwarden", ".json", async (f) => { const n = await invoke<number>("import_bitwarden", { json: await f.text() }); toast(`Imported ${n} items`); await refresh(); }),
+    fileBtn("Ente Auth", ".txt", async (f) => { toast(await invoke<string>("import_ente", { text: await f.text() })); await refresh(); }),
   );
+  const backupBtn = btn("Download encrypted backup", "btn-secondary wide", async () => {
+    try {
+      const json = await invoke<string>("export_backup");
+      const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+      h("a", { href: url, download: `flarepass-backup-${new Date().toISOString().slice(0, 10)}.json` }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast("Backup downloaded");
+    } catch (err) { toast(String(err)); }
+  });
 
-  const curPw = h("input", { type: "password", placeholder: "Current master password", style: "flex:1" });
-  const newPw = h("input", { type: "password", placeholder: "New master password (12+)", style: "flex:1" });
-  const acctTotp = h("input", { type: "text", placeholder: "TOTP code (if enabled)", style: "flex:1" });
-  const totpSec = h("input", { type: "text", placeholder: "2FA Base32 secret", style: "flex:1" });
-  const rotateRow = h("div", { class: "row" }, curPw, newPw);
-  const rotateActRow = h("div", { class: "row" }, acctTotp,
-    btn("Rotate Password", "btn-ghost", async () => {
-      try {
-        await invoke("rotate_master_password", { currentPassword: curPw.value, newPassword: newPw.value, totpCode: acctTotp.value.trim() || null });
-        curPw.value = ""; newPw.value = "";
-        toast("Master password rotated");
-      } catch (err) { toast(String(err)); }
-    }),
-  );
-  const totpRow = h("div", { class: "row" }, totpSec,
-    btn("Gen 2FA", "btn-ghost", () => {
-      const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-      const bytes = crypto.getRandomValues(new Uint8Array(20));
-      let b32 = "", bits = 0, val = 0;
-      for (const b of bytes) { val = (val << 8) | b; bits += 8; while (bits >= 5) { b32 += alpha[(val >>> (bits - 5)) & 31]; bits -= 5; } }
-      if (bits > 0) b32 += alpha[(val << (5 - bits)) & 31];
-      totpSec.value = b32;
-      toast("Add secret to authenticator, enter code above, then Enable");
-    }),
-    btn("Enable 2FA", "btn-ghost", async () => {
-      try {
-        await invoke("update_vault_totp", { currentPassword: curPw.value, totpSecretB32: totpSec.value.trim(), totpCode: acctTotp.value.trim() });
-        curPw.value = ""; toast("Vault login 2FA enabled");
-      } catch (err) { toast(String(err)); }
-    }),
-    btn("Disable 2FA", "btn-ghost", async () => {
-      try {
-        await invoke("update_vault_totp", { currentPassword: curPw.value, totpSecretB32: null, totpCode: acctTotp.value.trim() || null });
-        curPw.value = ""; toast("Vault login 2FA disabled");
-      } catch (err) { toast(String(err)); }
-    }),
-  );
-
-  openModal("Security & Unlock Settings",
-    lockSel.wrap, clipSel.wrap, totpSel.wrap,
-    ...Object.values(toggles).map((t) => t.wrap),
-    pinRow,
-    h("div", { class: "row" },
-      h("strong", { style: "flex:1;font-size:12px", textContent: "Active Sessions" }),
-      btn("Revoke Other Devices", "btn-ghost", async () => {
-        const n = await invoke<number>("revoke_other_sessions");
-        toast(`Revoked ${n} other session(s)`);
-        await loadSessions();
-      }),
+  const curPw = h("input", { type: "password", placeholder: "Current master password" });
+  const acctTotp = h("input", { type: "text", inputMode: "numeric", maxLength: 6, placeholder: "Current 2FA code (if on)" });
+  const newPw = h("input", { type: "password", placeholder: "New master password" });
+  const totpSec = h("input", { type: "text", placeholder: "2FA secret" });
+  const account = h("details", { class: "disclosure" },
+    h("summary", { class: "section-label", textContent: "Master password & 2FA" }),
+    h("div", { class: "stack" },
+      curPw, acctTotp,
+      h("div", { class: "row" }, newPw, btn("Change", "btn-secondary", async () => {
+        try {
+          await invoke("rotate_master_password", { currentPassword: curPw.value, newPassword: newPw.value, totpCode: acctTotp.value.trim() || null });
+          curPw.value = ""; newPw.value = "";
+          toast("Master password changed");
+        } catch (err) { toast(String(err)); }
+      })),
+      h("div", { class: "row" }, totpSec, btn("Generate", "btn-ghost", () => {
+        const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        const bytes = crypto.getRandomValues(new Uint8Array(20));
+        let b32 = "", bits = 0, val = 0;
+        for (const b of bytes) { val = (val << 8) | b; bits += 8; while (bits >= 5) { b32 += alpha[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+        if (bits > 0) b32 += alpha[(val << (5 - bits)) & 31];
+        totpSec.value = b32;
+      })),
+      h("div", { class: "row" },
+        btn("Turn on 2FA", "btn-secondary", async () => {
+          try { await invoke("update_vault_totp", { currentPassword: curPw.value, totpSecretB32: totpSec.value.trim(), totpCode: acctTotp.value.trim() }); curPw.value = ""; toast("2FA is on"); }
+          catch (err) { toast(String(err)); }
+        }),
+        btn("Turn off", "btn-ghost danger", async () => {
+          try { await invoke("update_vault_totp", { currentPassword: curPw.value, totpSecretB32: null, totpCode: acctTotp.value.trim() || null }); curPw.value = ""; toast("2FA is off"); }
+          catch (err) { toast(String(err)); }
+        }),
+      ),
     ),
-    sessionsList,
-    backupRow,
-    rotateRow, rotateActRow, totpRow,
-    btn("Save Settings", "btn-primary", async () => {
-      currentSettings = await invoke<DesktopSettings>("update_settings", {
-        settings: {
-          ...s,
-          auto_lock_minutes: Number(lockSel.sel.value),
-          clipboard_clear_seconds: Number(clipSel.sel.value),
-          totp_rollover_seconds: Number(totpSel.sel.value),
-          biometric_unlock_enabled: toggles.biometric_unlock_enabled.input.checked,
-          lock_on_sleep: toggles.lock_on_sleep.input.checked,
-          lock_on_screen_lock: toggles.lock_on_screen_lock.input.checked,
-          concealed_clipboard_enabled: toggles.concealed_clipboard_enabled.input.checked,
-          quick_access_enabled: toggles.quick_access_enabled.input.checked,
-          pin_require_master_on_restart: toggles.pin_require_master_on_restart.input.checked,
-        },
-      });
-      toast("Settings saved");
-      closeModal();
-    }),
+  );
+
+  openModal("Settings",
+    h("div", { class: "stack-lg" },
+      sectionEl("Security", group(
+        selRow("Auto-lock", "auto_lock_minutes", [[1, "1 minute"], [5, "5 minutes"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [240, "4 hours"], [0, "When I quit"]] as const),
+        switchRow("Lock when the computer sleeps", "lock_on_sleep"),
+        switchRow("Lock when the screen locks", "lock_on_screen_lock"),
+        // Biometric unlock is implemented for macOS (Touch ID) only.
+        navigator.platform.startsWith("Mac") ? switchRow("Touch ID", "biometric_unlock_enabled") : null,
+        switchRow("Master password after restart", "pin_require_master_on_restart"),
+        pinRow,
+      )),
+      sectionEl("Clipboard", group(
+        selRow("Clear clipboard", "clipboard_clear_seconds", [[10, "After 10 s"], [30, "After 30 s"], [60, "After 1 min"], [120, "After 2 min"], [0, "Never"]] as const),
+        switchRow("Keep copies out of clipboard history", "concealed_clipboard_enabled"),
+        selRow("Use next 2FA code in last", "totp_rollover_seconds", [[3, "3 s"], [5, "5 s"], [8, "8 s"], [0, "Off"]] as const),
+      )),
+      sectionEl("Quick access", group(switchRow(`Search from anywhere (${navigator.platform.startsWith("Mac") ? "⌘⇧Space" : "Ctrl+Shift+Space"})`, "quick_access_enabled"))),
+      h("section", undefined, h("h3", { class: "section-label", textContent: "Devices" }), sessionsList, revokeOthers),
+      sectionEl("Import & backup", importGrid, backupBtn),
+      account,
+    ),
   );
 }
 
@@ -691,7 +813,7 @@ function openQuickAccessPalette() {
   if (currentSettings && !currentSettings.quick_access_enabled) return;
   let matches: VaultItemSummary[] = [];
   let idx = 0;
-  const list = h("div", { class: "stack" });
+  const list = h("div", { class: "item-list palette-list" });
   const copySelected = async (target: VaultItemSummary, mode: "pw" | "user" | "totp") => {
     if (mode === "totp") {
       const t = await invoke<TotpResponse>("get_totp", { id: target.id });
@@ -710,7 +832,7 @@ function openQuickAccessPalette() {
   };
   const inp = h("input", {
     type: "search",
-    placeholder: "Quick Access: Enter = Password · ⇧Enter = User · ⌘Enter = 2FA",
+    placeholder: "Search to copy a password",
     oninput: () => { idx = 0; void render(); },
     onkeydown: async (e) => {
       if (e.key === "Escape") closeModal();
@@ -751,18 +873,26 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-document.querySelectorAll<HTMLButtonElement>("#smart-views .nav-item").forEach((b) => {
+document.querySelectorAll<HTMLButtonElement>("#smart-views .nav-item, #more-views .nav-item").forEach((b) => {
   b.onclick = () => {
-    document.querySelectorAll("#smart-views .nav-item").forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    activeView = b.dataset.view ?? "all";
-    activeTag = null;
+    setActiveView(b.dataset.view ?? "all");
     void refresh();
   };
 });
 
 searchInput.oninput = () => void refresh();
-$("btn-sync").onclick = async () => { await invoke("sync_vault"); toast("Synced"); await refresh(); };
+searchInput.placeholder = `Search  ${navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"}`;
+setIcon($("btn-gen-modal"), "wand", "Generator");
+setIcon($("btn-health-modal"), "heart", "Health");
+setIcon($("btn-settings-modal"), "gear", "Settings");
+setIcon($("btn-sync"), "sync", "Sync");
+setIcon($("btn-lock"), "lock", "Lock");
+$("btn-sync").onclick = async () => {
+  const b = $("btn-sync");
+  b.classList.add("spinning");
+  try { await invoke("sync_vault"); toast("Synced"); } finally { b.classList.remove("spinning"); }
+  await refresh();
+};
 $("btn-gen-modal").onclick = () => void openGeneratorModal();
 $("btn-health-modal").onclick = () => void openHealthModal();
 $("btn-settings-modal").onclick = () => void openSettingsModal();
@@ -787,7 +917,7 @@ void listen("vault-locked", () => { wipeFrontendOnLock(); void boot(); });
 
 $("btn-new").onclick = () => {
   const now = new Date().toISOString();
-  const fresh: VaultItem = { id: crypto.randomUUID(), type: "login", title: "New Item", domains: [], uris: [], favorite: false, preferred_for_domain: false, agent_policy: "prompt", created_at: now, updated_at: now };
+  const fresh: VaultItem = { id: crypto.randomUUID(), type: "login", title: "New login", domains: [], uris: [], favorite: false, preferred_for_domain: false, agent_policy: "prompt", created_at: now, updated_at: now };
   selectedId = fresh.id;
   selectedItemCache = fresh;
   void renderDetail(fresh);

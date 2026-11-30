@@ -69,7 +69,7 @@
         <button id="btn-scan-qr" class="icon-btn" title="Scan 2FA QR from active tab">QR</button>
       </div>
       <div id="filter-row" class="filter-row" role="tablist" aria-label="Filter"></div>
-      <p id="vault-status" class="status-text" hidden></p>
+      <p id="vault-status" class="toast" role="status" hidden></p>
       <div id="section-matched" class="section" hidden>
         <div class="section-label">This Site</div>
         <div id="list-matched" class="item-list"></div>
@@ -96,6 +96,7 @@
         </div>
         <div class="group">
           <label class="set-row"><span>Favorite</span><input id="item-fav" class="switch" type="checkbox" /></label>
+          <div class="set-row icon-row"><span>Icon</span><div id="item-icons" class="icon-choices" role="group" aria-label="Icon"></div></div>
           <label class="set-row"><span>Folder</span><select id="item-folder"></select></label>
           <div id="item-new-folder-row" class="set-row" hidden>
             <input id="item-new-folder" type="text" maxlength="40" placeholder="Folder name" />
