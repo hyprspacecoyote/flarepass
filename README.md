@@ -44,6 +44,7 @@ Grab the prebuilt files from the [**Latest Release**](https://github.com/hyprspa
   1. Download and unzip `flarepass-chrome.zip`
   2. Open `chrome://extensions`, toggle **Developer mode** on (top right)
   3. Click **Load unpacked** and select the unzipped folder
+  4. Keep that folder where it is: Chrome loads the extension from it on every launch. To update, unzip the new release over the same folder and click ↻ on `chrome://extensions`. The extension ID is always `bcamdhniogeiamcgeedjehllgaooipeb`.
 - **Firefox / Zen:**
   1. Open `flarepass-firefox.xpi` from Releases in Firefox or Zen and click **Add** (it's signed by Mozilla, so it stays installed)
   2. Open `about:addons` → **Flarepass** → **Permissions** → turn on **"Access your data for all websites"**

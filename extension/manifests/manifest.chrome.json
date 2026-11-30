@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Flarepass",
   "version": "0.1.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwJbntbmesu9sT6X3sqOo4HHn//jB447fyLQmhnQAb3/p8zA3+t6AvC4VlebPOaUP+214AUn+DEi5KB0PnfMWt3DRmtzNDRl/CF8LKdedk4NA/0hmkAq5rLI1yHjhPaS0SHPgfGkx0kC9gT4GpQx6ot/MFxsyNFleRhLLFQocey+l4Cje5CxyhHg2g3U3KB8X82wPtDlpgDi89TKbykU7sKJKF5RgtoYKdkqnJLO4hoCa0dnITYXjJVyaqAQ6MkoftVAXD3CImaLjWtP5Q0GsnjxbrOGdmK18nVhrcK/EIndCtc1MsuCdWyEPqHW4521Kmc55PuNMzvLNdoFwR78a6QIDAQAB",
   "description": "Fast, zero-knowledge password & passkey manager backed by Cloudflare Workers + D1.",
   "icons": {
     "16": "icons/icon-16.png",
