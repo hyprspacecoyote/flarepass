@@ -228,7 +228,77 @@ pub fn run_native_host(store: &LocalStore) -> Result<()> {
     Ok(())
 }
 
-/// Installs Chrome and/or Firefox Native Messaging manifests pointing to the current `vw` executable.
+/// A browser's native-messaging locations: macOS and Linux manifest folders (relative to home)
+/// and the Windows registry key under HKCU.
+struct BrowserHost {
+    mac_dir: &'static str,
+    linux_dir: &'static str,
+    windows_key: &'static str,
+}
+
+const CHROMIUM_BROWSERS: &[BrowserHost] = &[
+    BrowserHost { mac_dir: "Library/Application Support/Google/Chrome/NativeMessagingHosts", linux_dir: ".config/google-chrome/NativeMessagingHosts", windows_key: r"Software\Google\Chrome\NativeMessagingHosts" },
+    BrowserHost { mac_dir: "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts", linux_dir: ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts", windows_key: r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts" },
+    BrowserHost { mac_dir: "Library/Application Support/Microsoft Edge/NativeMessagingHosts", linux_dir: ".config/microsoft-edge/NativeMessagingHosts", windows_key: r"Software\Microsoft\Edge\NativeMessagingHosts" },
+    BrowserHost { mac_dir: "Library/Application Support/Arc/User Data/NativeMessagingHosts", linux_dir: "", windows_key: "" },
+    BrowserHost { mac_dir: "Library/Application Support/Chromium/NativeMessagingHosts", linux_dir: ".config/chromium/NativeMessagingHosts", windows_key: r"Software\Chromium\NativeMessagingHosts" },
+    BrowserHost { mac_dir: "Library/Application Support/Vivaldi/NativeMessagingHosts", linux_dir: ".config/vivaldi/NativeMessagingHosts", windows_key: r"Software\Vivaldi\NativeMessagingHosts" },
+];
+
+/// Firefox and Zen share Mozilla's locations; Zen also checks its own folder.
+const GECKO_BROWSERS: &[BrowserHost] = &[
+    BrowserHost { mac_dir: "Library/Application Support/Mozilla/NativeMessagingHosts", linux_dir: ".mozilla/native-messaging-hosts", windows_key: r"Software\Mozilla\NativeMessagingHosts" },
+    BrowserHost { mac_dir: "Library/Application Support/zen/NativeMessagingHosts", linux_dir: ".zen/native-messaging-hosts", windows_key: "" },
+];
+
+/// Writes the manifest where each browser looks for it. On Windows browsers find it through a
+/// registry value that points at one manifest file; elsewhere each browser has its own folder.
+fn register_manifest(
+    home: &std::path::Path,
+    wrapper_dir: &std::path::Path,
+    manifest: &serde_json::Value,
+    browsers: &[BrowserHost],
+    family: &str,
+) -> Result<Vec<PathBuf>> {
+    let body = serde_json::to_string_pretty(manifest)?;
+    let mut written = Vec::new();
+    if cfg!(windows) {
+        let path = wrapper_dir.join(format!("{NATIVE_HOST_NAME}.{family}.json"));
+        fs::write(&path, &body)?;
+        for b in browsers.iter().filter(|b| !b.windows_key.is_empty()) {
+            let key = format!(r"HKCU\{}\{NATIVE_HOST_NAME}", b.windows_key);
+            let status = std::process::Command::new("reg")
+                .args(["add", &key, "/ve", "/t", "REG_SZ", "/d"])
+                .arg(&path)
+                .arg("/f")
+                .stdout(std::process::Stdio::null())
+                .status()?;
+            if !status.success() {
+                return Err(anyhow!("Could not write registry key {key}"));
+            }
+        }
+        written.push(path);
+    } else {
+        for b in browsers {
+            let rel = if cfg!(target_os = "macos") { b.mac_dir } else { b.linux_dir };
+            if rel.is_empty() {
+                continue;
+            }
+            let dir = home.join(rel);
+            // Only register with browsers that are installed (their profile folder's parent exists).
+            if dir.parent().is_some_and(|p| !p.exists()) {
+                continue;
+            }
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{NATIVE_HOST_NAME}.json"));
+            fs::write(&path, &body)?;
+            written.push(path);
+        }
+    }
+    Ok(written)
+}
+
+/// Installs Chrome-family and/or Firefox-family Native Messaging manifests pointing to this executable.
 pub fn install_native_host_manifests(
     chrome_extension_id: Option<&str>,
     firefox_extension_id: Option<&str>,
@@ -266,7 +336,7 @@ pub fn install_native_host_manifests(
         if exe_str.chars().any(|c| "\"%!&|<>\r\n".contains(c)) {
             return Err(anyhow!("executable path contains unsafe Windows shell characters"));
         }
-        let p = wrapper_dir.join("vw-native-host.bat");
+        let p = wrapper_dir.join("flarepass-native-host.bat");
         fs::write(&p, format!("@echo off\r\n\"{exe_str}\" native-host\r\n"))?;
         p
     };
@@ -275,7 +345,7 @@ pub fn install_native_host_manifests(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&wrapper_dir, fs::Permissions::from_mode(0o700))?;
         let escaped = exe_str.replace('\'', "'\\''");
-        let p = wrapper_dir.join("vw-native-host.sh");
+        let p = wrapper_dir.join("flarepass-native-host.sh");
         fs::write(&p, format!("#!/bin/sh\nexec '{escaped}' native-host\n"))?;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
         p
@@ -289,13 +359,6 @@ pub fn install_native_host_manifests(
         if cid.len() != 32 || !cid.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
             return Err(anyhow!("invalid Chrome extension ID (expected 32 chars in a-p)"));
         }
-        let chrome_dir = if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/Google/Chrome/NativeMessagingHosts")
-        } else {
-            home.join(".config/google-chrome/NativeMessagingHosts")
-        };
-        fs::create_dir_all(&chrome_dir)?;
-        let manifest_path = chrome_dir.join(format!("{NATIVE_HOST_NAME}.json"));
         let manifest = json!({
             "name": NATIVE_HOST_NAME,
             "description": "Flarepass Native Biometric Unlock Bridge",
@@ -303,21 +366,12 @@ pub fn install_native_host_manifests(
             "type": "stdio",
             "allowed_origins": [format!("chrome-extension://{cid}/")]
         });
-        fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
-        installed.push(manifest_path);
+        installed.extend(register_manifest(&home, &wrapper_dir, &manifest, CHROMIUM_BROWSERS, "chromium")?);
     }
 
     if let Some(ff_id) = firefox_extension_id.filter(|s| !s.trim().is_empty()) {
         let ff_id = ff_id.trim();
         validate_firefox_extension_id(ff_id)?;
-
-        let firefox_dir = if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/Mozilla/NativeMessagingHosts")
-        } else {
-            home.join(".mozilla/native-messaging-hosts")
-        };
-        fs::create_dir_all(&firefox_dir)?;
-        let ff_manifest_path = firefox_dir.join(format!("{NATIVE_HOST_NAME}.json"));
         let ff_manifest = json!({
             "name": NATIVE_HOST_NAME,
             "description": "Flarepass Native Biometric Unlock Bridge",
@@ -325,8 +379,7 @@ pub fn install_native_host_manifests(
             "type": "stdio",
             "allowed_extensions": [ff_id]
         });
-        fs::write(&ff_manifest_path, serde_json::to_string_pretty(&ff_manifest)?)?;
-        installed.push(ff_manifest_path);
+        installed.extend(register_manifest(&home, &wrapper_dir, &ff_manifest, GECKO_BROWSERS, "gecko")?);
     }
 
     if installed.is_empty() {

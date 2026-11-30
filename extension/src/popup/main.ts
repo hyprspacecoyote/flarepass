@@ -573,7 +573,11 @@ $<HTMLInputElement>("chk-bio-unlock").onchange = async () => {
   const checked = $<HTMLInputElement>("chk-bio-unlock").checked;
   if (checked && chrome.permissions?.request && !(await chrome.permissions.request({ permissions: ["nativeMessaging"] }).catch(() => false))) {
     $<HTMLInputElement>("chk-bio-unlock").checked = false;
-    return setStatus("Native Messaging permission denied.");
+    return;
+  }
+  if (checked && !(await sendBg<{ ok: boolean }>({ type: "NATIVE_PING" })).ok) {
+    $<HTMLInputElement>("chk-bio-unlock").checked = false;
+    return setStatus("Couldn't reach the Flarepass app on this computer. Run `flarepass install-native-host` once, then try again.");
   }
   await updateSetting({ biometric_unlock_enabled: checked });
 };

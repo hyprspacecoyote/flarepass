@@ -34,7 +34,9 @@ fs.mkdirSync(OUT, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = [];
 function start(cmd, cmdArgs, cwd, env = {}) {
-  const child = spawn(cmd, cmdArgs, { cwd, env: { ...process.env, ...env }, stdio: "ignore", shell: isWin, detached: !isWin });
+  // Only npm's .cmd shims need a shell on Windows; quoting real executables through one breaks paths with spaces.
+  const shell = isWin && cmd.endsWith(".cmd");
+  const child = spawn(cmd, shell ? cmdArgs.map((a) => (/\s/.test(a) ? `"${a}"` : a)) : cmdArgs, { cwd, env: { ...process.env, ...env }, stdio: "ignore", shell, detached: !isWin });
   children.push(child);
   return child;
 }
@@ -265,7 +267,7 @@ const npx = isWin ? "npx.cmd" : "npx";
 const results = [];
 try {
   if (TARGETS.some((t) => t !== "desktop")) {
-    const mig = spawn(npx, ["wrangler", "d1", "migrations", "apply", "flarepass", "--local", "--persist-to", persist], { cwd: path.join(ROOT, "worker"), stdio: "ignore", shell: isWin });
+    const mig = spawn(npx, ["wrangler", "d1", "migrations", "apply", "flarepass", "--local", "--persist-to", isWin ? `"${persist}"` : persist], { cwd: path.join(ROOT, "worker"), stdio: "ignore", shell: isWin });
     await new Promise((r) => mig.on("exit", r));
     start(npx, ["wrangler", "dev", "--port", String(WORKER_PORT), "--persist-to", persist], path.join(ROOT, "worker"));
     await waitFor(`${SERVER}/api/meta`, 120_000);

@@ -716,6 +716,17 @@ async function handleMessage(
       return { ok: true, lockTimeoutMinutes: store.getLockTimeoutMinutes() };
     }
 
+    case "NATIVE_PING": {
+      // Biometric unlock goes through the flarepass app on this computer; check it answers.
+      if (!chrome.runtime.sendNativeMessage) return { ok: false, error: "Native messaging unavailable" };
+      try {
+        const resp = (await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, { action: "ping" })) as { ok?: boolean };
+        return { ok: Boolean(resp?.ok) };
+      } catch {
+        return { ok: false };
+      }
+    }
+
     case "PROBE_SERVER": {
       const origin = normalizeServerOrigin(String(msg.serverUrl ?? ""));
       let meta;
@@ -760,7 +771,7 @@ async function handleMessage(
       if (!chrome.runtime.sendNativeMessage) {
         return {
           ok: false,
-          error: "Grant nativeMessaging permission in Settings and run `vw install-native-host`",
+          error: "Turn on Biometric unlock in Settings first",
         };
       }
       const resp = (await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
