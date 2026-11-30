@@ -13,7 +13,9 @@
   --link: #0051c3;
   --danger: #dc2626;
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+  accent-color: var(--accent);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -28,6 +30,7 @@
     --text: #edeae4;
     --text-muted: #9c948a;
     --link: #60a5fa;
+    color-scheme: dark;
   }
 }
 
@@ -47,6 +50,40 @@ body {
   font-size: 11.5px;
   line-height: 1.35;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+/* Every text field and select gets the same look, not only ones inside .field. */
+input[type="text"],
+input[type="password"],
+input[type="search"],
+input[type="url"],
+select {
+  width: 100%;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text);
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 11.5px;
+  outline: none;
+}
+
+input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
+input:focus,
+select:focus {
+  border-color: var(--accent);
+}
+
+input[type="range"] {
+  width: 100%;
 }
 
 .topbar {
@@ -392,6 +429,206 @@ body {
 .icon-btn.danger:hover {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+
+.btn-ghost {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-ghost:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.btn-ghost.danger:hover {
+  color: var(--danger);
+}
+
+.btn-secondary {
+  white-space: nowrap;
+}
+
+.btn-secondary:hover {
+  background: var(--surface-hover);
+}
+
+.wide {
+  width: 100%;
+}
+
+.stack-lg {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.stack-lg > section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stack-lg .section-label {
+  margin-bottom: 0;
+}
+
+/* Grouped settings: label on the left, control on the right. */
+.group {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.set-row + .set-row {
+  border-top: 1px solid var(--border);
+}
+
+label.set-row {
+  cursor: pointer;
+}
+
+.set-row > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.set-row select {
+  width: auto;
+  flex-shrink: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+  text-align: right;
+  padding: 3px 4px;
+  cursor: pointer;
+}
+
+.set-row select:hover,
+.set-row select:focus {
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.set-row input[type="text"],
+.set-row input[type="password"] {
+  flex: 1;
+  background: transparent;
+  border-color: transparent;
+  padding: 4px 0;
+}
+
+.set-row input[type="text"]:focus,
+.set-row input[type="password"]:focus {
+  border-color: transparent;
+}
+
+.switch {
+  appearance: none;
+  flex-shrink: 0;
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--border);
+  cursor: pointer;
+  transition: background-color 160ms ease;
+}
+
+.switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 30%);
+  transition: transform 160ms ease;
+}
+
+.switch:checked {
+  background: var(--accent);
+}
+
+.switch:checked::before {
+  transform: translateX(12px);
+}
+
+.switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.import-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.file-btn {
+  position: relative;
+  text-align: center;
+  overflow: hidden;
+}
+
+.file-btn input[type="file"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.disclosure > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 2px 0;
+}
+
+.disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure > summary::after {
+  content: "›";
+  display: inline-block;
+  margin-left: 5px;
+  transition: transform 160ms ease;
+}
+
+.disclosure[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.disclosure[open] > summary {
+  margin-bottom: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .switch,
+  .switch::before,
+  .disclosure > summary::after {
+    transition: none;
+  }
 }
 
 [hidden] {

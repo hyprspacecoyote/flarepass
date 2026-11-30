@@ -134,7 +134,7 @@
           <div class="stat-box"><span id="stat-no2fa">0</span><small>No 2FA</small></div>
           <div class="stat-box"><span id="stat-breached">—</span><small>Breached</small></div>
         </div>
-        <button id="btn-hibp" class="btn-primary" type="button">Check Breaches (HIBP k-Anonymity)</button>
+        <button id="btn-hibp" class="btn-primary" type="button">Check for breached passwords</button>
         <p id="health-status" class="status-text" hidden></p>
         <div id="health-list" class="item-list"></div>
       </div>
@@ -143,7 +143,7 @@
     <main id="view-trash" class="panel" hidden>
       <div class="stack">
         <div class="row space-between">
-          <span class="section-label" style="margin:0">Trash (30-day recovery)</span>
+          <span class="section-label" style="margin:0">Deleted · kept 30 days</span>
           <button id="btn-empty-trash" class="icon-btn danger" type="button">Empty</button>
         </div>
         <div id="list-trash" class="item-list"></div>
@@ -151,96 +151,101 @@
     </main>
 
     <main id="view-settings" class="panel" hidden>
-      <div class="stack">
-        <div class="section-label">Lock &amp; Security</div>
-        <label class="field">
-          <span>Auto-Lock Timeout</span>
-          <select id="select-lock-timeout">
-            <option value="1">1 minute</option>
-            <option value="5">5 minutes</option>
-            <option value="15">15 minutes</option>
-            <option value="30">30 minutes</option>
-            <option value="60">1 hour</option>
-            <option value="240">4 hours</option>
-            <option value="0">Until browser closes</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Clipboard Auto-Clear</span>
-          <select id="select-clip-clear">
-            <option value="10">10 seconds</option>
-            <option value="30">30 seconds</option>
-            <option value="60">60 seconds</option>
-            <option value="120">2 minutes</option>
-            <option value="0">Disabled</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>TOTP Rollover Threshold (Ente-style)</span>
-          <select id="select-totp-rollover">
-            <option value="5">5 seconds (next code)</option>
-            <option value="3">3 seconds</option>
-            <option value="8">8 seconds</option>
-            <option value="0">Disabled</option>
-          </select>
-        </label>
-        <label class="check"><input id="chk-auto-totp" type="checkbox" /> Auto-copy TOTP on login fill</label>
-        <label class="check"><input id="chk-inline-overlay" type="checkbox" /> Inline autofill dropdown</label>
-        <label class="check"><input id="chk-save-prompt" type="checkbox" /> Save &amp; update password banner</label>
-        <label class="check"><input id="chk-bio-unlock" type="checkbox" /> Biometric unlock (Native Host)</label>
-        <label class="check"><input id="chk-pin-restart" type="checkbox" /> Require master password on restart</label>
-        <div class="row">
-          <input id="input-new-pin" type="password" placeholder="Set Quick-Unlock PIN (4+)" style="flex:1" />
-          <button id="btn-save-pin" class="icon-btn" type="button">Set PIN</button>
-          <button id="btn-clear-pin" class="icon-btn" type="button">Off</button>
-        </div>
-        <div class="section-label">Never-Fill Domains</div>
-        <div class="row">
-          <input id="input-never-domain" type="text" placeholder="example.com or 192.168.1.1:8080" style="flex:1" />
-          <button id="btn-add-never" class="icon-btn" type="button">Add</button>
-        </div>
-        <div id="list-never" class="item-list"></div>
-        <div class="section-label">Active Sessions</div>
-        <div class="row">
-          <button id="btn-refresh-sessions" class="icon-btn" type="button">Refresh</button>
-          <button id="btn-revoke-others" class="icon-btn" type="button">Revoke Other Devices</button>
-        </div>
-        <div id="list-sessions" class="item-list"></div>
-        <div class="section-label">Backup &amp; Import</div>
-        <div class="row">
-          <button id="btn-export-backup" class="icon-btn" type="button">Export Encrypted Backup</button>
-        </div>
-        <label class="field">
-          <span>Bitwarden JSON</span>
-          <input id="file-bitwarden" type="file" accept=".json" />
-        </label>
-        <label class="field">
-          <span>1Password 1PUX (export.data)</span>
-          <input id="file-1pux" type="file" accept=".json,.data" />
-        </label>
-        <label class="field">
-          <span>Generic CSV (Chrome / 1Password / LastPass)</span>
-          <input id="file-csv" type="file" accept=".csv" />
-        </label>
-        <label class="field">
-          <span>Ente Auth Export (.txt)</span>
-          <input id="file-ente" type="file" accept=".txt" />
-        </label>
-        <div class="section-label">Master Password &amp; Vault 2FA</div>
-        <div class="row">
-          <input id="input-cur-master" type="password" placeholder="Current password" style="flex:1" />
-          <input id="input-new-master" type="password" placeholder="New password (12+)" style="flex:1" />
-        </div>
-        <div class="row">
-          <input id="input-acct-totp" type="text" inputmode="numeric" placeholder="TOTP code (if enabled)" style="flex:1" />
-          <button id="btn-rotate-master" class="icon-btn" type="button">Rotate Password</button>
-        </div>
-        <div class="row">
-          <input id="input-2fa-secret" type="text" placeholder="2FA Base32 secret (click Generate)" style="flex:1" />
-          <button id="btn-gen-2fa" class="icon-btn" type="button">Gen</button>
-          <button id="btn-enable-2fa" class="icon-btn" type="button">Enable</button>
-          <button id="btn-disable-2fa" class="icon-btn" type="button">Disable</button>
-        </div>
+      <div class="stack-lg">
+        <section>
+          <h2 class="section-label">Security</h2>
+          <div class="group">
+            <label class="set-row"><span>Auto-lock</span>
+              <select id="select-lock-timeout">
+                <option value="1">1 minute</option>
+                <option value="5">5 minutes</option>
+                <option value="15">15 minutes</option>
+                <option value="30">30 minutes</option>
+                <option value="60">1 hour</option>
+                <option value="240">4 hours</option>
+                <option value="0">When browser closes</option>
+              </select>
+            </label>
+            <label class="set-row"><span>Clear clipboard</span>
+              <select id="select-clip-clear">
+                <option value="10">After 10 s</option>
+                <option value="30">After 30 s</option>
+                <option value="60">After 1 min</option>
+                <option value="120">After 2 min</option>
+                <option value="0">Never</option>
+              </select>
+            </label>
+            <label class="set-row"><span>Biometric unlock</span><input id="chk-bio-unlock" class="switch" type="checkbox" /></label>
+            <label class="set-row"><span>Master password after restart</span><input id="chk-pin-restart" class="switch" type="checkbox" /></label>
+            <div class="set-row">
+              <input id="input-new-pin" type="password" inputmode="numeric" placeholder="Quick-unlock PIN" />
+              <button id="btn-save-pin" class="btn-secondary" type="button">Set</button>
+              <button id="btn-clear-pin" class="btn-ghost" type="button">Remove</button>
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <h2 class="section-label">Autofill</h2>
+          <div class="group">
+            <label class="set-row"><span>Suggestions in fields</span><input id="chk-inline-overlay" class="switch" type="checkbox" /></label>
+            <label class="set-row"><span>Offer to save passwords</span><input id="chk-save-prompt" class="switch" type="checkbox" /></label>
+            <label class="set-row"><span>Copy 2FA code after filling</span><input id="chk-auto-totp" class="switch" type="checkbox" /></label>
+            <label class="set-row"><span>Use next 2FA code in last</span>
+              <select id="select-totp-rollover">
+                <option value="3">3 s</option>
+                <option value="5">5 s</option>
+                <option value="8">8 s</option>
+                <option value="0">Off</option>
+              </select>
+            </label>
+            <div class="set-row">
+              <input id="input-never-domain" type="text" placeholder="Never fill on… (example.com)" />
+              <button id="btn-add-never" class="btn-secondary" type="button">Add</button>
+            </div>
+          </div>
+          <div id="list-never" class="item-list"></div>
+        </section>
+
+        <section>
+          <div class="row space-between">
+            <h2 class="section-label">Devices</h2>
+            <button id="btn-refresh-sessions" class="btn-ghost" type="button">Refresh</button>
+          </div>
+          <div id="list-sessions" class="item-list"></div>
+          <button id="btn-revoke-others" class="btn-ghost danger" type="button">Sign out other devices</button>
+        </section>
+
+        <section>
+          <h2 class="section-label">Import &amp; Backup</h2>
+          <div class="import-grid">
+            <label class="btn-secondary file-btn">Bitwarden<input id="file-bitwarden" type="file" accept=".json" /></label>
+            <label class="btn-secondary file-btn">1Password<input id="file-1pux" type="file" accept=".json,.data,.1pux" /></label>
+            <label class="btn-secondary file-btn">CSV<input id="file-csv" type="file" accept=".csv" /></label>
+            <label class="btn-secondary file-btn">Ente Auth<input id="file-ente" type="file" accept=".txt" /></label>
+          </div>
+          <button id="btn-export-backup" class="btn-secondary wide" type="button">Download encrypted backup</button>
+        </section>
+
+        <details class="disclosure">
+          <summary class="section-label">Master password &amp; 2FA</summary>
+          <div class="stack">
+            <input id="input-cur-master" type="password" placeholder="Current master password" />
+            <input id="input-acct-totp" type="text" inputmode="numeric" maxlength="6" placeholder="Current 2FA code (if on)" />
+            <div class="row">
+              <input id="input-new-master" type="password" placeholder="New master password" />
+              <button id="btn-rotate-master" class="btn-secondary" type="button">Change</button>
+            </div>
+            <div class="row">
+              <input id="input-2fa-secret" type="text" placeholder="2FA secret" />
+              <button id="btn-gen-2fa" class="btn-ghost" type="button">Generate</button>
+            </div>
+            <div class="row">
+              <button id="btn-enable-2fa" class="btn-secondary" type="button" style="flex:1">Turn on 2FA</button>
+              <button id="btn-disable-2fa" class="btn-ghost danger" type="button" style="flex:1">Turn off</button>
+            </div>
+          </div>
+        </details>
         <p id="settings-status" class="status-text" hidden></p>
       </div>
     </main>
