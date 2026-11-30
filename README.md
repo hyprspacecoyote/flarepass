@@ -28,9 +28,9 @@
 ## Step 1: Deploy Your Personal Vault Server (1 Click)
 
 1. Click the **Deploy to Cloudflare** button above and sign in to your free [Cloudflare account](https://dash.cloudflare.com/sign-up).
-2. On the setup page, keep the D1 database it proposes and connect GitHub (Cloudflare copies Flarepass into a new repo in your account so it can redeploy).
-3. When asked for **`SETUP_TOKEN`**, enter a long random string you make up. You'll type it once in Step 3.
-4. Click **Create and deploy**. Cloudflare creates the database, applies the schema, and deploys your Worker.
+2. On the setup page, pick a project name (not `flarepass` if you already have a GitHub repo with that name), keep the proposed D1 database, and click **Deploy**. Cloudflare creates the database, applies the schema, and deploys your Worker.
+3. When it finishes, open **Workers & Pages → your project → Settings → Variables and Secrets → Add**, choose type **Secret**, name it `SETUP_TOKEN`, and set it to a long random string you make up (for example from `openssl rand -base64 24`). You'll type it once in Step 3.
+4. Don't use the **Variable name / value** box under *Advanced settings* on the setup page: those are build-time variables, not secrets your Worker can read.
 5. Copy your Worker URL from the finished page, e.g. `https://flarepass.<your-subdomain>.workers.dev`. Opening `<url>/api/meta` should show `"initialized": false`.
 
 ---
