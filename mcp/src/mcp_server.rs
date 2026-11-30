@@ -94,7 +94,8 @@ where
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "flarepass-mcp", "version": "0.1.0" }
+                "serverInfo": { "name": "flarepass-mcp", "version": "0.1.0" },
+                "instructions": "Flarepass holds the user's logins, API keys and 2FA codes. To give an API key to a shell command, prefer running it through `flarepass run --env VAR=\"<item title or id>\" -- <command>` so the secret goes straight into the process environment and never appears in this conversation. Use vault_search to find item titles and IDs. Use vault_get_secret only when you truly need the value itself."
             }
         }),
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -182,7 +183,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "vault_get_secret",
-            "description": "Retrieve specific secret fields for an item by ID. Enforces per-item agent_policy (deny/prompt/allow) and logs every access.",
+            "description": "Retrieve specific secret fields for an item by ID (API Key items keep the key in `password`). Enforces per-item agent_policy (deny/prompt/allow) and logs every access. To pass an API key to a command, prefer `flarepass run --env VAR=<item> -- <command>` so the key never enters the conversation.",
             "inputSchema": {
                 "type": "object",
                 "required": ["id", "fields", "reason"],
@@ -446,7 +447,7 @@ where
     }
 }
 
-fn enforce_policy<F>(
+pub(crate) fn enforce_policy<F>(
     store: &LocalStore,
     item: &VaultItem,
     fields: &[String],

@@ -116,20 +116,27 @@ Store your SSH keys once in Flarepass as **SSH Key** items, put the public key i
 
 ## Local AI Coding Agents (Optional MCP)
 
-Register the prebuilt `flarepass` binary as a stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server in Claude Code, Codex, or T3 Code:
+Sign in once, then register Flarepass with every agent on this machine:
 
-```json
-{
-  "mcpServers": {
-    "flarepass": {
-      "command": "/usr/local/bin/flarepass",
-      "args": ["mcp"]
-    }
-  }
-}
+```bash
+flarepass login --server https://flarepass.<your-subdomain>.workers.dev
+flarepass mcp install        # Claude Code, Codex, Cursor, Claude Desktop (whichever are installed)
 ```
 
-Every item has an Agent Policy (`deny`, `prompt`, or `allow`), and every agent access is recorded in `~/.config/flarepass/mcp-audit.jsonl`.
+Use `--client codex` (repeatable) to pick specific agents, or `flarepass mcp config` to print the JSON for any other MCP client.
+
+### API keys without pasting them into the chat
+
+Save the key as an **API Key** item (for example titled `Cloudflare API`). An agent, or you, can then run a command with the key injected straight into its environment:
+
+```bash
+flarepass run --env CLOUDFLARE_API_TOKEN="Cloudflare API" -- wrangler deploy
+flarepass run -e TUNNEL_TOKEN="Cloudflare Tunnel" -- cloudflared tunnel run
+```
+
+The key never appears in the agent's transcript or your shell history. `ITEM` is an item ID or exact title; add `#username`, `#notes`, or `#totp` to pick another field (default: password). Repeat `--env` for several variables. The MCP server tells agents to use `flarepass run`, and `vault_get_secret` is still there when an agent needs the value itself.
+
+Every item has an Agent Policy: `deny` (invisible to agents), `prompt` (a native dialog asks you first, showing the command or reason), or `allow` (released while unlocked). Every access, through MCP or `flarepass run`, is logged to `~/.config/flarepass/mcp-audit.jsonl`.
 
 ---
 

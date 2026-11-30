@@ -101,13 +101,13 @@ impl LocalStore {
     pub fn server_url(&self) -> Result<String> {
         let db_raw = self
             .get_config("server_url")?
-            .ok_or_else(|| anyhow!("Not logged in. Run `vw login --server <url>` first."))?;
+            .ok_or_else(|| anyhow!("Not logged in. Run `flarepass login --server <url>` first."))?;
         let db_origin = flarepass_core::normalize_server_origin(&db_raw)
             .map_err(|e| anyhow!("Invalid server_url in local config: {e}"))?;
         if !self.allow_insecure_file_keystore {
             let kr_raw = keyring::Entry::new(KEYRING_SERVICE, KEYRING_SERVER_URL)?
                 .get_password()
-                .map_err(|_| anyhow!("Pinned server URL missing from OS Keychain. Run `vw login` again."))?;
+                .map_err(|_| anyhow!("Pinned server URL missing from OS Keychain. Run `flarepass login` again."))?;
             let kr_origin = flarepass_core::normalize_server_origin(&kr_raw)
                 .map_err(|e| anyhow!("Invalid pinned server_url in OS Keychain: {e}"))?;
             if kr_origin != db_origin {
@@ -227,13 +227,13 @@ impl LocalStore {
         let (auth_b64, vault_b64, token) = if self.allow_insecure_file_keystore {
             let a = self
                 .get_config("fallback_auth_key_b64")?
-                .ok_or_else(|| anyhow!("Vault is locked. Run `vw login` first."))?;
+                .ok_or_else(|| anyhow!("Vault is locked. Run `flarepass login` first."))?;
             let v = self
                 .get_config("fallback_vault_key_b64")?
-                .ok_or_else(|| anyhow!("Vault is locked. Run `vw login` first."))?;
+                .ok_or_else(|| anyhow!("Vault is locked. Run `flarepass login` first."))?;
             let t = self
                 .get_config("fallback_token")?
-                .ok_or_else(|| anyhow!("Vault is locked. Run `vw login` first."))?;
+                .ok_or_else(|| anyhow!("Vault is locked. Run `flarepass login` first."))?;
             (a, v, t)
         } else {
             let from_keyring = (|| -> Result<(String, String, String)> {
@@ -243,7 +243,7 @@ impl LocalStore {
                 Ok((a, v, t))
             })();
             from_keyring.map_err(|_| {
-                anyhow!("Vault is locked or OS keyring is unavailable. Run `vw login` first.")
+                anyhow!("Vault is locked or OS keyring is unavailable. Run `flarepass login` first.")
             })?
         };
 

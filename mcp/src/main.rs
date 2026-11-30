@@ -1,7 +1,9 @@
+mod agent_setup;
 mod approval;
 mod client;
 mod mcp_server;
 mod native_host;
+mod run_cmd;
 mod ssh_agent;
 mod storage;
 
@@ -96,8 +98,23 @@ enum Commands {
     ImportEnte { path: PathBuf },
     /// Download raw encrypted `.fpbackup` snapshot from the Worker
     Backup { output: PathBuf },
-    /// Start the local JSON-RPC 2.0 stdio MCP server for AI agents
-    Mcp,
+    /// Start the stdio MCP server for AI agents (`flarepass mcp install` registers it with your agents)
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpAction>,
+    },
+    /// Run a command with vault secrets injected as environment variables (never printed)
+    ///
+    /// Example: flarepass run --env CLOUDFLARE_API_TOKEN="Cloudflare API" -- wrangler deploy
+    Run {
+        /// NAME=ITEM[#field]: ITEM is an item ID or exact title; field is
+        /// password (default), username, notes, or totp. Repeatable.
+        #[arg(long = "env", short = 'e', value_name = "NAME=ITEM[#field]", required = true)]
+        env: Vec<String>,
+        /// Command and arguments to run
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Run a local OpenSSH agent (SSH_AUTH_SOCK) backed by synced SSH Key items
     SshAgent {
         /// Custom Unix socket path (defaults to ~/.flarepass/agent.sock)
@@ -116,6 +133,18 @@ enum Commands {
         #[arg(long)]
         firefox_id: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Register Flarepass with installed agents (Claude Code, Codex, Cursor, Claude Desktop)
+    Install {
+        /// Only these clients (claude-code, codex, cursor, claude-desktop); default: all detected
+        #[arg(long = "client", value_parser = clap::builder::PossibleValuesParser::new(agent_setup::CLIENTS))]
+        clients: Vec<String>,
+    },
+    /// Print the MCP config JSON for any other agent
+    Config,
 }
 
 fn main() -> Result<()> {
@@ -187,7 +216,7 @@ fn main() -> Result<()> {
             let res = client.login(&LoginRequest {
                 auth_key_b64: B64.encode(*auth_key),
                 totp_code: totp,
-                device_label: Some("vw-cli".into()),
+                device_label: Some("flarepass-cli".into()),
                 since: None,
             })?;
             if res.metadata.kdf != kdf {
@@ -342,8 +371,21 @@ fn main() -> Result<()> {
             println!("Saved encrypted backup to {}", output.display());
         }
 
-        Commands::Mcp => {
+        Commands::Mcp { action: None } => {
             mcp_server::run_stdio_mcp(&store)?;
+        }
+        Commands::Mcp { action: Some(McpAction::Install { clients }) } => {
+            agent_setup::install(&clients)?;
+            if store.load_session_secrets().is_err() {
+                println!("\nVault is locked on this machine. Run `flarepass login --server <url>` so agents can use it.");
+            }
+        }
+        Commands::Mcp { action: Some(McpAction::Config) } => {
+            println!("{}", serde_json::to_string_pretty(&agent_setup::config_snippet()?)?);
+        }
+
+        Commands::Run { env, command } => {
+            run_cmd::run_with_secrets(&store, &env, &command)?;
         }
 
         Commands::SshAgent { socket, sync } => {

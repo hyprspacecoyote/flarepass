@@ -165,22 +165,27 @@ Store your SSH key(s) once in Flarepass as an **SSH Key** item (in the Desktop a
 
 ## Step 6: Connect Local AI Coding Agents (Optional MCP)
 
-Flarepass includes a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server so coding agents (Claude Code, Codex, T3 Code, etc.) can request specific credentials without ever seeing your master password or full vault.
+Sign in once, then register Flarepass with every agent on this machine:
 
-Register `flarepass mcp` as a stdio MCP server in your agent's config:
-```json
-{
-  "mcpServers": {
-    "flarepass": {
-      "command": "/path/to/flarepass/target/release/flarepass",
-      "args": ["mcp"]
-    }
-  }
-}
+```bash
+./target/release/flarepass login --server https://flarepass.<your-subdomain>.workers.dev
+./target/release/flarepass mcp install   # Claude Code, Codex, Cursor, Claude Desktop (whichever are installed)
 ```
 
-- Every item has an **Agent Policy**: `deny` (invisible), `prompt` (asks you with a native OS dialog before releasing), or `allow` (released automatically while unlocked).
-- All agent requests are logged locally to `~/.config/flarepass/mcp-audit.jsonl`.
+Use `--client codex` (repeatable) to pick specific agents, or `flarepass mcp config` to print the JSON for any other MCP client.
+
+### API keys without pasting them into the chat
+
+Save the key as an **API Key** item (for example titled `Cloudflare API`). An agent, or you, can then run a command with the key injected straight into its environment:
+
+```bash
+flarepass run --env CLOUDFLARE_API_TOKEN="Cloudflare API" -- wrangler deploy
+flarepass run -e TUNNEL_TOKEN="Cloudflare Tunnel" -- cloudflared tunnel run
+```
+
+The key never appears in the agent's transcript or your shell history. `ITEM` is an item ID or exact title; add `#username`, `#notes`, or `#totp` to pick another field (default: password). Repeat `--env` for several variables. The MCP server tells agents to use `flarepass run`, and `vault_get_secret` is still there when an agent needs the value itself.
+
+Every item has an Agent Policy: `deny` (invisible to agents), `prompt` (a native dialog asks you first, showing the command or reason), or `allow` (released while unlocked). Every access, through MCP or `flarepass run`, is logged to `~/.config/flarepass/mcp-audit.jsonl`.
 
 ---
 
