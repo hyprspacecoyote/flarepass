@@ -105,7 +105,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-assets
-          find target/release/bundle -maxdepth 3 \( -name "*.dmg" -o -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp {} release-assets/ \;
+          find target/release/bundle -maxdepth 3 \( -name "*.dmg" -o -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) ! -name "linuxdeploy*" -exec cp {} release-assets/ \;
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.os }}
