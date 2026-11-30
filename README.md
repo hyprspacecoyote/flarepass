@@ -161,3 +161,5 @@ Requires Node.js 20+ and Rust.
 
 See [SPEC.md](SPEC.md) for the encryption format (`vw-v1`), sync conflict contract, and architecture.
 </details>
+
+Building from source instead? See [docs/MANUAL-SETUP.md](docs/MANUAL-SETUP.md).
