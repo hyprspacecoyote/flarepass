@@ -71,6 +71,25 @@ function requireJsonContentType(request: Request): Response | null {
   return null;
 }
 
+/** GET / — a plain page so opening the server address in a browser shows it's working. */
+async function handleStatusPage(url: URL, env: Env): Promise<Response> {
+  const meta = (await (await handleGetMeta(env)).json()) as { initialized?: boolean };
+  const host = url.host.replace(/[<>&"]/g, "");
+  const next = meta.initialized
+    ? "This server has a vault. Open Flarepass and unlock it."
+    : `Open the Flarepass extension or app, paste <b>${host}</b>, and click Continue to create your vault.`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Flarepass</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#f7f7f8;color:#1d1d1f}main{max-width:28rem;padding:2rem}h1{font-size:1.25rem;margin:0 0 .5rem}h1::before{content:"";display:inline-block;width:.6em;height:.6em;border-radius:50%;background:#2ea043;margin-right:.5em;vertical-align:.1em}p{margin:0;color:#555}@media(prefers-color-scheme:dark){body{background:#161618;color:#f2f2f2}p{color:#aaa}}</style></head>
+<body><main><h1>Flarepass server is running</h1><p>${next}</p></main></body></html>`;
+  return new Response(html, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") {
@@ -90,7 +109,9 @@ export default {
         }
       }
 
-      if (method === "GET" && path === "/api/health") {
+      if (method === "GET" && path === "/") {
+        response = await handleStatusPage(url, env);
+      } else if (method === "GET" && path === "/api/health") {
         response = jsonResponse({ ok: true, service: "flarepass" });
       } else if (method === "GET" && path === "/api/meta") {
         response = await handleGetMeta(env);
