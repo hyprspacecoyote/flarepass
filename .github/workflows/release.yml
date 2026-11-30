@@ -28,11 +28,12 @@ jobs:
           mkdir -p ../release-assets
           (cd dist/chrome && zip -qr ../../../release-assets/flarepass-chrome.zip .)
           (cd dist/firefox && zip -qr ../../../release-assets/flarepass-firefox.zip .)
+      # Mozilla signs each version once: bump "version" in extension/manifests/*.json before tagging.
       - name: Sign Firefox/Zen extension (unlisted, addons.mozilla.org)
         if: env.AMO_JWT_ISSUER != ''
         run: |
           cd extension
-          npx --yes web-ext@8.3.0 sign --source-dir dist/firefox --channel unlisted \
+          npx --yes web-ext@10.8.0 sign --source-dir dist/firefox --channel unlisted \
             --api-key "$AMO_JWT_ISSUER" --api-secret "$AMO_JWT_SECRET" \
             --artifacts-dir web-ext-artifacts
           cp web-ext-artifacts/*.xpi ../release-assets/flarepass-firefox.xpi

@@ -45,9 +45,8 @@ Grab the prebuilt files from the [**Latest Release**](https://github.com/hyprspa
   2. Open `chrome://extensions`, toggle **Developer mode** on (top right)
   3. Click **Load unpacked** and select the unzipped folder
 - **Firefox / Zen:**
-  1. Download and unzip `flarepass-firefox.zip`
-  2. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select `manifest.json`
-  3. Open `about:addons` → **Flarepass** → **Permissions** → turn on **"Access your data for all websites"**
+  1. Open `flarepass-firefox.xpi` from Releases in Firefox or Zen and click **Add** (it's signed by Mozilla, so it stays installed)
+  2. Open `about:addons` → **Flarepass** → **Permissions** → turn on **"Access your data for all websites"**
 
 ### Desktop App (Optional)
 Download and open the installer for your OS from Releases:
