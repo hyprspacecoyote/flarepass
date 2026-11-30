@@ -12,6 +12,9 @@ permissions:
 jobs:
   extensions:
     runs-on: ubuntu-latest
+    env:
+      AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+      AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,10 +28,18 @@ jobs:
           mkdir -p ../release-assets
           (cd dist/chrome && zip -qr ../../../release-assets/flarepass-chrome.zip .)
           (cd dist/firefox && zip -qr ../../../release-assets/flarepass-firefox.zip .)
+      - name: Sign Firefox/Zen extension (unlisted, addons.mozilla.org)
+        if: env.AMO_JWT_ISSUER != ''
+        run: |
+          cd extension
+          npx --yes web-ext@8.3.0 sign --source-dir dist/firefox --channel unlisted \
+            --api-key "$AMO_JWT_ISSUER" --api-secret "$AMO_JWT_SECRET" \
+            --artifacts-dir web-ext-artifacts
+          cp web-ext-artifacts/*.xpi ../release-assets/flarepass-firefox.xpi
       - uses: actions/upload-artifact@v4
         with:
           name: extensions
-          path: release-assets/*.zip
+          path: release-assets/*
 
   cli:
     strategy:

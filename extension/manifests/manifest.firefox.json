@@ -15,7 +15,8 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "flarepass@nickgraham.space",
-      "strict_min_version": "128.0"
+      "strict_min_version": "128.0",
+      "data_collection_permissions": { "required": ["none"] }
     }
   },
   "permissions": ["storage", "activeTab", "scripting", "alarms", "clipboardWrite"],
