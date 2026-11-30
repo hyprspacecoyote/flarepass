@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flarepass</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">Flarepass</span>
+      </div>
+      <div class="topbar-actions" id="topbar-actions" hidden>
+        <button id="btn-sync" class="icon-btn" title="Sync">Sync</button>
+        <button id="btn-lock" class="icon-btn" title="Lock">Lock</button>
+      </div>
+    </header>
+
+    <nav class="tabbar" id="tabbar" hidden>
+      <button class="tab-btn active" data-tab="vault">Vault</button>
+      <button class="tab-btn" data-tab="generate">Gen</button>
+      <button class="tab-btn" data-tab="health">Health</button>
+      <button class="tab-btn" data-tab="trash">Trash</button>
+      <button class="tab-btn" data-tab="settings">Settings</button>
+    </nav>
+
+    <main id="view-unlock" class="panel">
+      <div id="quick-unlock-box" class="stack" hidden>
+        <button id="btn-bio-unlock" class="btn-primary" hidden>Unlock with Biometrics</button>
+        <div id="pin-unlock-row" class="row" hidden>
+          <input id="input-pin-unlock" type="password" placeholder="Quick-Unlock PIN" />
+          <button id="btn-pin-unlock" class="btn-secondary">Unlock</button>
+        </div>
+        <hr class="divider" />
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <button id="mode-unlock" class="btn-secondary active" type="button" style="flex:1">Unlock</button>
+        <button id="mode-init" class="btn-secondary" type="button" style="flex:1">New Vault</button>
+      </div>
+      <form id="unlock-form" class="stack">
+        <label class="field">
+          <span>Worker URL</span>
+          <input id="input-server" type="url" placeholder="https://flarepass.yourname.workers.dev" required />
+        </label>
+        <label class="field" id="field-setup-token" hidden>
+          <span>Setup Token</span>
+          <input id="input-setup-token" type="password" placeholder="SETUP_TOKEN from Cloudflare" />
+        </label>
+        <label class="field">
+          <span>Master Password</span>
+          <input id="input-password" type="password" autocomplete="current-password" required />
+        </label>
+        <label class="field" id="field-confirm-password" hidden>
+          <span>Confirm Master Password</span>
+          <input id="input-password-confirm" type="password" autocomplete="new-password" />
+        </label>
+        <label class="field" id="field-totp">
+          <span>2FA Code (if enabled)</span>
+          <input id="input-totp" type="text" inputmode="numeric" maxlength="6" placeholder="000000" />
+        </label>
+        <button type="submit" class="btn-primary" id="btn-unlock">Unlock Vault</button>
+        <p id="unlock-error" class="error-text" hidden></p>
+      </form>
+    </main>
+
+    <main id="view-vault" class="panel" hidden>
+      <div class="search-wrap row">
+        <input id="input-search" type="search" placeholder="Search logins, domains, tags…" autofocus />
+        <button id="btn-scan-qr" class="icon-btn" title="Scan 2FA QR from active tab">QR</button>
+      </div>
+      <p id="vault-status" class="status-text" hidden></p>
+      <div id="section-matched" class="section" hidden>
+        <div class="section-label">This Site</div>
+        <div id="list-matched" class="item-list"></div>
+      </div>
+      <div class="section">
+        <div class="section-label" id="all-label">Vault</div>
+        <div id="list-all" class="item-list"></div>
+      </div>
+    </main>
+
+    <main id="view-generate" class="panel" hidden>
+      <div class="stack">
+        <div class="row">
+          <button id="gen-mode-pw" class="btn-secondary active" type="button">Password</button>
+          <button id="gen-mode-phrase" class="btn-secondary" type="button">Passphrase</button>
+          <span id="gen-entropy" class="badge-muted"></span>
+        </div>
+        <div class="gen-output-box">
+          <code id="gen-output" class="gen-output"></code>
+          <div class="row">
+            <button id="btn-gen-refresh" class="icon-btn" type="button">Regen</button>
+            <button id="btn-gen-copy" class="btn-primary" type="button">Copy</button>
+          </div>
+        </div>
+        <div id="gen-pw-opts" class="stack">
+          <label class="field">
+            <span>Length: <strong id="gen-len-val">20</strong></span>
+            <input id="gen-len" type="range" min="8" max="64" value="20" />
+          </label>
+          <div class="check-grid">
+            <label class="check"><input id="gen-upper" type="checkbox" checked /> A-Z</label>
+            <label class="check"><input id="gen-lower" type="checkbox" checked /> a-z</label>
+            <label class="check"><input id="gen-digits" type="checkbox" checked /> 0-9</label>
+            <label class="check"><input id="gen-symbols" type="checkbox" checked /> !@#$</label>
+            <label class="check"><input id="gen-unambig" type="checkbox" /> No 0/O/l/1</label>
+          </div>
+        </div>
+        <div id="gen-phrase-opts" class="stack" hidden>
+          <label class="field">
+            <span>Words: <strong id="gen-words-val">5</strong></span>
+            <input id="gen-words" type="range" min="3" max="10" value="5" />
+          </label>
+          <div class="row">
+            <label class="field" style="flex:1">
+              <span>Separator</span>
+              <input id="gen-sep" type="text" value="-" maxlength="3" />
+            </label>
+            <label class="check"><input id="gen-cap" type="checkbox" checked /> Caps</label>
+            <label class="check"><input id="gen-num" type="checkbox" checked /> Number</label>
+          </div>
+        </div>
+        <div class="row space-between">
+          <span class="section-label" style="margin:0">Recent History</span>
+          <button id="btn-gen-clear-hist" class="icon-btn" type="button">Clear</button>
+        </div>
+        <div id="gen-history" class="item-list"></div>
+      </div>
+    </main>
+
+    <main id="view-health" class="panel" hidden>
+      <div class="stack">
+        <div class="health-grid">
+          <div class="stat-box"><span id="stat-weak">0</span><small>Weak</small></div>
+          <div class="stat-box"><span id="stat-reused">0</span><small>Reused</small></div>
+          <div class="stat-box"><span id="stat-no2fa">0</span><small>No 2FA</small></div>
+          <div class="stat-box"><span id="stat-breached">—</span><small>Breached</small></div>
+        </div>
+        <button id="btn-hibp" class="btn-primary" type="button">Check Breaches (HIBP k-Anonymity)</button>
+        <p id="health-status" class="status-text" hidden></p>
+        <div id="health-list" class="item-list"></div>
+      </div>
+    </main>
+
+    <main id="view-trash" class="panel" hidden>
+      <div class="stack">
+        <div class="row space-between">
+          <span class="section-label" style="margin:0">Trash (30-day recovery)</span>
+          <button id="btn-empty-trash" class="icon-btn danger" type="button">Empty</button>
+        </div>
+        <div id="list-trash" class="item-list"></div>
+      </div>
+    </main>
+
+    <main id="view-settings" class="panel" hidden>
+      <div class="stack">
+        <div class="section-label">Lock &amp; Security</div>
+        <label class="field">
+          <span>Auto-Lock Timeout</span>
+          <select id="select-lock-timeout">
+            <option value="1">1 minute</option>
+            <option value="5">5 minutes</option>
+            <option value="15">15 minutes</option>
+            <option value="30">30 minutes</option>
+            <option value="60">1 hour</option>
+            <option value="240">4 hours</option>
+            <option value="0">Until browser closes</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Clipboard Auto-Clear</span>
+          <select id="select-clip-clear">
+            <option value="10">10 seconds</option>
+            <option value="30">30 seconds</option>
+            <option value="60">60 seconds</option>
+            <option value="120">2 minutes</option>
+            <option value="0">Disabled</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>TOTP Rollover Threshold (Ente-style)</span>
+          <select id="select-totp-rollover">
+            <option value="5">5 seconds (next code)</option>
+            <option value="3">3 seconds</option>
+            <option value="8">8 seconds</option>
+            <option value="0">Disabled</option>
+          </select>
+        </label>
+        <label class="check"><input id="chk-auto-totp" type="checkbox" /> Auto-copy TOTP on login fill</label>
+        <label class="check"><input id="chk-inline-overlay" type="checkbox" /> Inline autofill dropdown</label>
+        <label class="check"><input id="chk-save-prompt" type="checkbox" /> Save &amp; update password banner</label>
+        <label class="check"><input id="chk-bio-unlock" type="checkbox" /> Biometric unlock (Native Host)</label>
+        <label class="check"><input id="chk-pin-restart" type="checkbox" /> Require master password on restart</label>
+        <div class="row">
+          <input id="input-new-pin" type="password" placeholder="Set Quick-Unlock PIN (4+)" style="flex:1" />
+          <button id="btn-save-pin" class="icon-btn" type="button">Set PIN</button>
+          <button id="btn-clear-pin" class="icon-btn" type="button">Off</button>
+        </div>
+        <div class="section-label">Never-Fill Domains</div>
+        <div class="row">
+          <input id="input-never-domain" type="text" placeholder="example.com or 192.168.1.1:8080" style="flex:1" />
+          <button id="btn-add-never" class="icon-btn" type="button">Add</button>
+        </div>
+        <div id="list-never" class="item-list"></div>
+        <div class="section-label">Active Sessions</div>
+        <div class="row">
+          <button id="btn-refresh-sessions" class="icon-btn" type="button">Refresh</button>
+          <button id="btn-revoke-others" class="icon-btn" type="button">Revoke Other Devices</button>
+        </div>
+        <div id="list-sessions" class="item-list"></div>
+        <div class="section-label">Backup &amp; Import</div>
+        <div class="row">
+          <button id="btn-export-backup" class="icon-btn" type="button">Export Encrypted Backup</button>
+        </div>
+        <label class="field">
+          <span>Bitwarden JSON</span>
+          <input id="file-bitwarden" type="file" accept=".json" />
+        </label>
+        <label class="field">
+          <span>1Password 1PUX (export.data)</span>
+          <input id="file-1pux" type="file" accept=".json,.data" />
+        </label>
+        <label class="field">
+          <span>Generic CSV (Chrome / 1Password / LastPass)</span>
+          <input id="file-csv" type="file" accept=".csv" />
+        </label>
+        <label class="field">
+          <span>Ente Auth Export (.txt)</span>
+          <input id="file-ente" type="file" accept=".txt" />
+        </label>
+        <div class="section-label">Master Password &amp; Vault 2FA</div>
+        <div class="row">
+          <input id="input-cur-master" type="password" placeholder="Current password" style="flex:1" />
+          <input id="input-new-master" type="password" placeholder="New password (12+)" style="flex:1" />
+        </div>
+        <div class="row">
+          <input id="input-acct-totp" type="text" inputmode="numeric" placeholder="TOTP code (if enabled)" style="flex:1" />
+          <button id="btn-rotate-master" class="icon-btn" type="button">Rotate Password</button>
+        </div>
+        <div class="row">
+          <input id="input-2fa-secret" type="text" placeholder="2FA Base32 secret (click Generate)" style="flex:1" />
+          <button id="btn-gen-2fa" class="icon-btn" type="button">Gen</button>
+          <button id="btn-enable-2fa" class="icon-btn" type="button">Enable</button>
+          <button id="btn-disable-2fa" class="icon-btn" type="button">Disable</button>
+        </div>
+        <p id="settings-status" class="status-text" hidden></p>
+      </div>
+    </main>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "flarepass-deploy",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "db:migrate:remote": "wrangler d1 migrations apply flarepass --remote"
+  },
+  "devDependencies": {
+    "wrangler": "^3.114.17"
+  }
+}

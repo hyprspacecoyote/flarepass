@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flarepass Passkey Confirmation</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">Flarepass Passkey</span>
+      </div>
+    </header>
+    <main class="panel stack">
+      <div class="section-label" id="prompt-heading">Confirm Passkey</div>
+      <p id="prompt-summary"></p>
+      <div id="candidate-list" class="item-list"></div>
+      <div class="stack">
+        <button id="btn-approve" class="btn-primary">Approve</button>
+        <button id="btn-cancel" class="btn-secondary">Cancel (Use OS Passkey)</button>
+      </div>
+    </main>
+    <script type="module" src="./confirm.ts"></script>
+  </body>
+</html>

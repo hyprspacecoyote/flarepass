@@ -1,0 +1,15 @@
+name = "flarepass"
+main = "worker/src/index.ts"
+compatibility_date = "2025-11-01"
+
+# Works out of the box on free *.workers.dev with no custom domain required.
+workers_dev = true
+
+# Optional: uncomment to attach a custom domain later.
+# routes = [{ pattern = "vault.example.com", custom_domain = true }]
+
+[[d1_databases]]
+binding = "VAULT_DB"
+database_name = "flarepass"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "worker/migrations"

@@ -1,0 +1,163 @@
+<p align="center">
+  <img src="assets/icon.png" alt="Flarepass App Icon" width="128" height="128" />
+</p>
+
+<h1 align="center">Flarepass</h1>
+
+<p align="center">
+  A fast, self-hosted, zero-knowledge password, passkey, 2FA, and SSH key manager that runs on your own free Cloudflare account — no Node.js, Rust, or VPS required.
+</p>
+
+<p align="center">
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/hyprspacecoyote/flarepass">
+    <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
+  </a>
+</p>
+
+---
+
+## Why Flarepass?
+
+- **You own the server — for $0/month:** Runs on Cloudflare Workers + D1 free tier (`*.workers.dev`, no custom domain or server maintenance required).
+- **Zero-knowledge encryption:** Everything is encrypted on your device with your master password (Argon2id + AES-256-GCM) before it ever leaves your computer or phone. Cloudflare only stores opaque ciphertext.
+- **No dev tools required:** Deploy your backend in one click from your browser and download prebuilt installers for **Chrome / Brave / Arc**, **Firefox / Zen**, **macOS / Windows / Linux**, and the **SSH Agent / MCP CLI**.
+- **Easy migration:** One-click import from **Bitwarden**, **1Password (`.1pux`)**, **Ente Auth (`.txt`)**, or **CSV**.
+
+---
+
+## Step 1: Deploy Your Personal Vault Server (1 Click)
+
+1. Click the **Deploy to Cloudflare** button above (sign in to a free [Cloudflare account](https://dash.cloudflare.com/sign-up) if prompted).
+2. Cloudflare will automatically create your private D1 database, apply the schema migrations, and deploy your personal **Flarepass** Worker.
+3. In the Cloudflare Dashboard → **Workers & Pages** → **flarepass** → **Settings** → **Variables and Secrets**, add a temporary secret named `SETUP_TOKEN` (set it to any random passphrase you make up — you'll delete it right after Step 3).
+4. Copy your new Worker URL from the dashboard, e.g.:
+   `https://flarepass.<your-subdomain>.workers.dev`
+
+---
+
+## Step 2: Download & Install Flarepass
+
+Grab the prebuilt files from the [**Latest Release**](https://github.com/hyprspacecoyote/flarepass/releases/latest) (no Node.js or Rust needed):
+
+### Browser Extension
+- **Chrome / Brave / Arc / Edge:**
+  1. Download and unzip `flarepass-chrome.zip`
+  2. Open `chrome://extensions`, toggle **Developer mode** on (top right)
+  3. Click **Load unpacked** and select the unzipped folder
+- **Firefox / Zen:**
+  1. Download and unzip `flarepass-firefox.zip`
+  2. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select `manifest.json`
+  3. Open `about:addons` → **Flarepass** → **Permissions** → turn on **"Access your data for all websites"**
+
+### Desktop App (Optional)
+Download and open the installer for your OS from Releases:
+- **macOS:** `Flarepass_*.dmg`
+- **Windows:** `Flarepass_*.msi` or `.exe`
+- **Linux (Pop!_OS / Ubuntu):** `Flarepass_*.deb` or `.AppImage`
+
+---
+
+## Step 3: Create Your Vault
+
+You can initialize your vault right inside the Browser Extension or Desktop App — no terminal needed:
+
+1. Click the **Flarepass** shield icon in your browser toolbar (or open the Desktop app).
+2. Switch to the **New Vault** tab.
+3. Enter your **Worker URL**, your temporary **`SETUP_TOKEN`**, and choose a strong **Master Password** (12+ characters — **it cannot be recovered if lost**).
+4. Click **Initialize Vault**. You're now signed in!
+5. **Important:** Go back to the Cloudflare Dashboard → **flarepass** → **Settings** → **Variables and Secrets** and **delete `SETUP_TOKEN`** so nobody else can ever call `/init`.
+
+### Importing Existing Passwords & 2FA Codes
+Open **Settings → Import** in the Browser Extension or Desktop App to import:
+- **Bitwarden** (Export Vault → unencrypted `.json`)
+- **1Password** (`.1pux`)
+- **Ente Auth** (Export → plain-text `.txt`)
+- **CSV**
+
+*(Delete any unencrypted export files from your Downloads folder once imported.)*
+
+---
+
+## Everyday Use
+
+- **Autofill logins:** Click any username/password field for the inline menu, or press `Cmd+Shift+L` (`Ctrl+Shift+L` on Windows/Linux) to autofill and cycle through matching accounts.
+- **2FA / TOTP codes:** Autofilling a login with 2FA automatically copies the current 6-digit code to your clipboard (rolling over to the next code if less than 5 seconds remain).
+- **Passkeys:** Works automatically on WebAuthn/passkey sites — Flarepass prompts to save new passkeys and sign in with existing ones.
+- **Cards & Identities:** Click into checkout or address forms to autofill from the inline menu or toolbar popup.
+- **SSO & Homelab LAN sites:** Use **Fill ↗** in search results for unassociated SSO domains. Local network hosts (`.local`, `.lan`, `192.168.x.x`, `10.x.x.x`, Tailscale `100.x`) work over plain `http://` automatically; public websites require `https://`.
+- **Desktop shortcuts:** `⌘K` search, `⌘N` new item, `⌘⇧Space` Spotlight Quick-Access, `⌘L` lock.
+
+---
+
+## Synced SSH Keys Across All Your Computers (`flarepass ssh-agent`)
+
+Store your SSH keys once in Flarepass as **SSH Key** items, put the public key in `~/.ssh/authorized_keys` on your servers, and SSH from any computer where you're signed in — **without ever saving private keys to `~/.ssh/`**.
+
+1. Download the prebuilt `flarepass` CLI binary from [**Releases**](https://github.com/hyprspacecoyote/flarepass/releases/latest) and put it on your `PATH` (e.g. `/usr/local/bin/flarepass`).
+2. Sign in and start the agent:
+   ```bash
+   flarepass login --server https://flarepass.<your-subdomain>.workers.dev
+   flarepass ssh-agent --sync
+   ```
+3. Add two lines to `~/.ssh/config`:
+   ```sshconfig
+   Host *
+       IdentityAgent ~/.flarepass/agent.sock
+   ```
+4. Verify with `ssh-add -L`, then `ssh <host>` or `git commit -S` as usual.
+
+**Per-key approval policies:**
+- **`allow`** — signs silently while unlocked (great for homelab SSH; note any local process running as your user can sign with `allow`-policy keys).
+- **`prompt`** — pops a native OS confirmation dialog showing the key fingerprint, target server host-key fingerprint, and a `[via forwarded agent]` warning when forwarded via `ssh -A`.
+- **`deny`** — keeps the key encrypted in your vault without exposing it to SSH.
+- Running `flarepass lock` immediately revokes SSH access.
+
+---
+
+## Local AI Coding Agents (Optional MCP)
+
+Register the prebuilt `flarepass` binary as a stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server in Claude Code, Codex, or T3 Code:
+
+```json
+{
+  "mcpServers": {
+    "flarepass": {
+      "command": "/usr/local/bin/flarepass",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Every item has an Agent Policy (`deny`, `prompt`, or `allow`), and every agent access is recorded in `~/.config/flarepass/mcp-audit.jsonl`.
+
+---
+
+## Security & Backups
+
+- **Enable 2FA on your vault:** Turn on TOTP 2FA in **Settings → Security** so your Worker requires both your master password and a 6-digit code to sign in on new devices.
+- **Encrypted backups:** Export a `.fpbackup` snapshot anytime from **Settings → Export Encrypted Backup** (or `flarepass backup vault.fpbackup`). It stays encrypted with your master password and is safe to store anywhere.
+- **Active Sessions:** View and revoke other signed-in devices anytime in **Settings → Active Sessions**.
+
+---
+
+## Troubleshooting
+
+- **Firefox/Zen inline menu isn't appearing:** Enable **"Access your data for all websites"** in `about:addons` → **Flarepass** → **Permissions**.
+- **Offline mode:** The Desktop app and `flarepass` CLI/SSH agent work offline using your local encrypted cache (including LAN SSH). Offline edits sync automatically when reconnected.
+
+<details>
+<summary><strong>Building from source (for developers)</strong></summary>
+
+Requires Node.js 20+ and Rust.
+
+```bash
+# Run all 5 verification layers (Rust, Worker, Extension, Desktop, iOS Swift)
+./check.sh
+
+# Build all end-user release bundles locally into dist-release/
+./package.sh
+```
+
+See [SPEC.md](SPEC.md) for the encryption format (`vw-v1`), sync conflict contract, and architecture.
+</details>

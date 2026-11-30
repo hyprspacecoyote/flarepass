@@ -1,0 +1,383 @@
+use std::collections::BTreeMap;
+use regex::RegexBuilder;
+use url::Url;
+
+use crate::error::{Result, VaultError};
+use crate::model::{UriMatchMode, UriRule, VaultItem};
+
+const MAX_REGEX_LEN: usize = 160;
+const MAX_REGEX_TARGET_CHARS: usize = 512;
+
+/// Validates and normalizes a Flarepass server URL to its canonical origin (`https://...`,
+/// or `http://localhost` / `http://127.0.0.1` for local dev). Rejects plaintext HTTP to remote hosts.
+pub fn normalize_server_origin(raw: &str) -> Result<String> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|e| VaultError::Import(format!("invalid server URL: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| VaultError::Import("server URL missing host".into()))?;
+    let is_local = host == "localhost" || host == "127.0.0.1";
+    if parsed.scheme() != "https" && !(is_local && parsed.scheme() == "http") {
+        return Err(VaultError::Import(
+            "server URL must use https:// (http:// is only allowed for localhost/127.0.0.1)".into(),
+        ));
+    }
+    Ok(parsed.origin().ascii_serialization())
+}
+
+fn parse_web_url(input: &str) -> Option<Url> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        let scheme_lc = scheme.to_ascii_lowercase();
+        if scheme_lc != "http" && scheme_lc != "https" {
+            return None;
+        }
+        Url::parse(trimmed).ok()
+    } else if trimmed.contains('@') {
+        // Reject bare email addresses like `user@example.com`.
+        None
+    } else if trimmed.contains(':') && !trimmed.starts_with('[') {
+        // Bare host:port is allowed only if the part after `:` is strictly ASCII digits (valid u16 port).
+        let (_, after) = trimmed.split_once(':')?;
+        let port_part = after.split('/').next().unwrap_or("");
+        if port_part.is_empty()
+            || !port_part.bytes().all(|b| b.is_ascii_digit())
+            || port_part.parse::<u16>().is_err()
+        {
+            return None;
+        }
+        Url::parse(&format!("https://{trimmed}")).ok()
+    } else {
+        Url::parse(&format!("https://{trimmed}")).ok()
+    }
+}
+
+/// Strips a single leading `www.` ONLY when the remainder still contains a dot
+/// (prevents collapsing `www.com` -> `com`, `www.ck` -> `ck`, or `www.localhost` -> `localhost`).
+fn strip_leading_www(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix("www.") {
+        if rest.contains('.') {
+            return rest;
+        }
+    }
+    host
+}
+
+fn has_explicit_port(normalized_host_with_port: &str) -> bool {
+    if normalized_host_with_port.starts_with('[') {
+        normalized_host_with_port.contains("]:")
+    } else {
+        normalized_host_with_port.contains(':')
+    }
+}
+
+fn is_safe_regex_pattern(raw: &str) -> bool {
+    if raw.chars().count() > MAX_REGEX_LEN {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'\\' && (b'1'..=b'9').contains(&bytes[i + 1]) {
+            return false;
+        }
+    }
+    // Reject nested quantifiers matching `/\([^)]*[+*][^)]*\)[+*?{]/` for parity with JS/Swift engines.
+    if let Ok(nested) = RegexBuilder::new(r"\([^)]*[+*][^)]*\)[+*?{]").build() {
+        if nested.is_match(raw) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Normalizes an `http://`, `https://`, or bare web hostname into a lowercase host
+/// (stripping scheme, port, path, trailing dots, and leading `www.` when safe).
+/// Rejects non-web schemes such as `androidapp://`, `iosapp://`, `chrome-extension://`, etc.
+pub fn normalize_host(input: &str) -> Option<String> {
+    let parsed = parse_web_url(input)?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    Some(strip_leading_www(host).to_string())
+}
+
+/// Computes the grouping key (eTLD+1) for a URL or hostname using the Public Suffix List.
+/// Falls back to the normalized host for IPs, `localhost`, or private/bare suffixes.
+pub fn site_group_key(input: &str) -> Option<String> {
+    let host = normalize_host(input)?;
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host);
+    if host == "localhost" || unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return Some(host);
+    }
+
+    match psl::domain_str(&host) {
+        Some(registrable) => Some(registrable.to_string()),
+        None => Some(host),
+    }
+}
+
+/// Normalizes a URL or host:port while preserving explicit non-default ports
+/// (e.g. `http://192.168.1.50:8096/web` -> `192.168.1.50:8096`, `https://github.com:443/` -> `github.com`).
+pub fn normalize_host_with_port(input: &str) -> Option<String> {
+    let parsed = parse_web_url(input)?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    let host = strip_leading_www(host);
+    match parsed.port() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host.to_string()),
+    }
+}
+
+fn starts_with_http_scheme(s: &str) -> bool {
+    s.trim().as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+}
+
+fn is_local_or_lan_host(host: &str) -> bool {
+    if matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        return a == 10
+            || a == 127
+            || (a == 192 && b == 168)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 100 && (64..=127).contains(&b));
+    }
+    false
+}
+
+/// Refuses matching an `http://` target against an `https://` or schemeless rule/domain
+/// (prevents sslstrip/plain-HTTP credential downgrade), except for loopback & private LAN/Tailscale hosts.
+fn is_scheme_compatible(stored_raw: &str, target_raw: &str, target_host: &str) -> bool {
+    if starts_with_http_scheme(target_raw) {
+        starts_with_http_scheme(stored_raw) || is_local_or_lan_host(target_host)
+    } else {
+        true
+    }
+}
+
+/// Evaluates a single `UriRule` against `target_url`.
+/// Returns `Some(tier)` (higher is more specific: Exact=5, StartsWith/Regex=4, Host=3, ExactHostBaseDomain=2, eTLD+1=1)
+/// or `None` if it does not match (or is `Never`).
+pub fn match_uri_rule(rule: &UriRule, target_url: &str) -> Option<u8> {
+    let raw = rule.uri.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match rule.match_mode {
+        UriMatchMode::Never => None,
+        UriMatchMode::Exact => {
+            if target_url.trim().trim_end_matches('/') == raw.trim_end_matches('/') {
+                Some(5)
+            } else {
+                None
+            }
+        }
+        UriMatchMode::StartsWith => {
+            let rule_url = Url::parse(raw).ok()?;
+            if rule_url.scheme() != "http" && rule_url.scheme() != "https" {
+                return None;
+            }
+            let target_parsed = Url::parse(target_url.trim()).ok()?;
+            if target_parsed.scheme() != "http" && target_parsed.scheme() != "https" {
+                return None;
+            }
+            if rule_url.origin() != target_parsed.origin() {
+                return None;
+            }
+            if target_parsed
+                .as_str()
+                .starts_with(rule_url.as_str().trim_end_matches('/'))
+            {
+                Some(4)
+            } else {
+                None
+            }
+        }
+        UriMatchMode::Regex => {
+            if !is_safe_regex_pattern(raw) {
+                return None;
+            }
+            let re = RegexBuilder::new(raw).size_limit(1 << 16).build().ok()?;
+            let truncated: String = target_url.chars().take(MAX_REGEX_TARGET_CHARS).collect();
+            if re.is_match(&truncated) {
+                Some(4)
+            } else {
+                None
+            }
+        }
+        UriMatchMode::Host => {
+            let target_host = normalize_host(target_url)?;
+            if !is_scheme_compatible(raw, target_url, &target_host) {
+                return None;
+            }
+            let rule_hp = normalize_host_with_port(raw)?;
+            let target_hp = normalize_host_with_port(target_url)?;
+            if rule_hp == target_hp {
+                Some(3)
+            } else {
+                None
+            }
+        }
+        UriMatchMode::BaseDomain => {
+            let rule_host = normalize_host(raw)?;
+            let target_host = normalize_host(target_url)?;
+            if !is_scheme_compatible(raw, target_url, &target_host) {
+                return None;
+            }
+            if rule_host == target_host {
+                Some(2)
+            } else {
+                let target_group = site_group_key(&target_host)?;
+                let rule_group = site_group_key(&rule_host)?;
+                if rule_group == target_group {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Returns true if `target_url` matches any entry in the global never-fill blocklist.
+pub fn is_never_fill_url(target_url: &str, never_fill_domains: &[String]) -> bool {
+    let Some(target_host) = normalize_host(target_url) else {
+        return false;
+    };
+    let target_hp = normalize_host_with_port(target_url);
+    never_fill_domains.iter().any(|entry| {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(hp) = normalize_host_with_port(trimmed) {
+            if has_explicit_port(&hp) {
+                return target_hp.as_deref() == Some(hp.as_str());
+            }
+        }
+        if let Some(h) = normalize_host(trimmed) {
+            return h == target_host || target_host.ends_with(&format!(".{h}"));
+        }
+        false
+    })
+}
+
+/// Groups non-trashed items automatically by their primary eTLD+1 site key (or `"other"` if no domain).
+pub fn group_items_by_site<'a>(items: &'a [VaultItem]) -> BTreeMap<String, Vec<&'a VaultItem>> {
+    let mut groups: BTreeMap<String, Vec<&'a VaultItem>> = BTreeMap::new();
+    for item in items.iter().filter(|i| !i.is_trashed()) {
+        let key = item
+            .domains
+            .first()
+            .and_then(|d| site_group_key(d))
+            .or_else(|| item.uris.first().and_then(|u| site_group_key(&u.uri)))
+            .unwrap_or_else(|| "other".to_string());
+        groups.entry(key).or_default().push(item);
+    }
+
+    for list in groups.values_mut() {
+        list.sort_by(|a, b| {
+            b.preferred_for_domain
+                .cmp(&a.preferred_for_domain)
+                .then_with(|| b.favorite.cmp(&a.favorite))
+                .then_with(|| b.last_used_at.cmp(&a.last_used_at))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+    }
+
+    groups
+}
+
+/// Finds and ranks all matching non-trashed vault items for a target browser URL,
+/// honoring per-URI match modes (`exact`, `starts_with`, `regex`, `host` w/ port, `base_domain`, `never`)
+/// and the global never-fill blocklist.
+pub fn match_items_for_url_with_rules<'a>(
+    items: &'a [VaultItem],
+    target_url: &str,
+    never_fill_domains: &[String],
+) -> Vec<&'a VaultItem> {
+    if is_never_fill_url(target_url, never_fill_domains) {
+        return Vec::new();
+    }
+    let Some(target_host) = normalize_host(target_url) else {
+        return Vec::new();
+    };
+    let target_group = site_group_key(&target_host);
+
+    let mut scored: Vec<(u8, &'a VaultItem)> = items
+        .iter()
+        .filter(|item| !item.is_trashed())
+        .filter_map(|item| {
+            let mut best_tier: u8 = 0;
+
+            if !item.uris.is_empty() {
+                for rule in &item.uris {
+                    if let Some(tier) = match_uri_rule(rule, target_url) {
+                        best_tier = best_tier.max(tier);
+                    }
+                }
+            } else {
+                for raw in &item.domains {
+                    if !is_scheme_compatible(raw, target_url, &target_host) {
+                        continue;
+                    }
+                    let Some(h) = normalize_host(raw) else {
+                        continue;
+                    };
+                    if h == target_host {
+                        best_tier = best_tier.max(2);
+                    } else if target_group.is_some() && site_group_key(&h) == target_group {
+                        best_tier = best_tier.max(1);
+                    }
+                }
+            }
+
+            if best_tier > 0 {
+                Some((best_tier, item))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    scored.sort_by(|(tier_a, a), (tier_b, b)| {
+        tier_b
+            .cmp(tier_a)
+            .then_with(|| b.preferred_for_domain.cmp(&a.preferred_for_domain))
+            .then_with(|| b.favorite.cmp(&a.favorite))
+            .then_with(|| {
+                b.last_used_at
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(a.last_used_at.as_deref().unwrap_or(""))
+            })
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    scored.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Finds and ranks all matching vault items for a target browser URL (no global never-fill list).
+pub fn match_items_for_url<'a>(items: &'a [VaultItem], target_url: &str) -> Vec<&'a VaultItem> {
+    match_items_for_url_with_rules(items, target_url, &[])
+}

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flarepass</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Unlock Overlay -->
+      <section id="unlock-screen" class="unlock-screen">
+        <div class="unlock-card">
+          <div class="brand-row">
+            <span class="brand-dot"></span>
+            <h1>Flarepass</h1>
+          </div>
+          <div id="quick-unlock-box" class="stack" style="margin-bottom:10px" hidden>
+            <button id="btn-bio-unlock" class="btn-primary" type="button" hidden>Unlock with Touch ID / Biometrics</button>
+            <div id="pin-unlock-row" class="row" hidden>
+              <input id="unlock-pin" type="password" placeholder="Quick-Unlock PIN" style="flex:1" />
+              <button id="btn-pin-unlock" class="btn-ghost" type="button">Unlock</button>
+            </div>
+            <hr class="divider" />
+          </div>
+          <div class="row" style="margin-bottom:10px">
+            <button id="mode-unlock" class="btn-ghost active" type="button" style="flex:1">Unlock</button>
+            <button id="mode-init" class="btn-ghost" type="button" style="flex:1">New Vault</button>
+          </div>
+          <form id="unlock-form" class="stack">
+            <label class="field">
+              <span>Worker URL</span>
+              <input id="unlock-server" type="url" placeholder="https://flarepass.yourname.workers.dev" required />
+            </label>
+            <label class="field" id="field-setup-token" hidden>
+              <span>Setup Token</span>
+              <input id="unlock-setup-token" type="password" placeholder="SETUP_TOKEN from Cloudflare" />
+            </label>
+            <label class="field">
+              <span>Master Password</span>
+              <input id="unlock-password" type="password" required />
+            </label>
+            <label class="field" id="field-confirm-password" hidden>
+              <span>Confirm Master Password</span>
+              <input id="unlock-password-confirm" type="password" />
+            </label>
+            <label class="field" id="field-totp">
+              <span>2FA Code (optional)</span>
+              <input id="unlock-totp" type="text" inputmode="numeric" maxlength="6" placeholder="000000" />
+            </label>
+            <button id="btn-unlock-submit" type="submit" class="btn-primary">Unlock Vault</button>
+            <p id="unlock-error" class="error-text" hidden></p>
+          </form>
+        </div>
+      </section>
+
+      <!-- Main 3-Pane Workspace -->
+      <div id="workspace" class="workspace" hidden>
+        <aside class="sidebar">
+          <div class="sidebar-header">
+            <span class="brand-dot"></span>
+            <span class="brand-title">Flarepass</span>
+          </div>
+          <nav class="nav-group" id="smart-views">
+            <button class="nav-item active" data-view="all">All Items</button>
+            <button class="nav-item" data-view="favorites">Favorites</button>
+            <button class="nav-item" data-view="preferred">Preferred</button>
+            <button class="nav-item" data-view="passkeys">Passkeys</button>
+            <button class="nav-item" data-view="totp">2FA / TOTP</button>
+            <button class="nav-item" data-view="agent_allowed">Agent Allowed</button>
+            <button class="nav-item" data-view="needs_attention">Needs Attention</button>
+            <button class="nav-item" data-view="trash">Trash</button>
+          </nav>
+          <div class="nav-section-label">Tags</div>
+          <div id="tag-list" class="nav-group"></div>
+          <div class="sidebar-footer" style="flex-direction:column;gap:5px">
+            <div class="row">
+              <button id="btn-gen-modal" class="btn-ghost" style="flex:1">Generator</button>
+              <button id="btn-health-modal" class="btn-ghost" style="flex:1">Health</button>
+              <button id="btn-settings-modal" class="btn-ghost" style="flex:1">Settings</button>
+            </div>
+            <div class="row">
+              <button id="btn-sync" class="btn-ghost" style="flex:1">Sync</button>
+              <button id="btn-new" class="btn-primary-sm" style="flex:1">+ New</button>
+              <button id="btn-lock" class="btn-ghost" style="flex:1">Lock</button>
+            </div>
+          </div>
+        </aside>
+
+        <section class="list-pane">
+          <div class="search-bar row">
+            <input id="search-input" type="search" placeholder="Search (⌘K)…" style="flex:1" />
+            <button id="btn-empty-trash" class="btn-ghost danger" hidden>Empty</button>
+          </div>
+          <div id="item-list" class="item-list"></div>
+        </section>
+
+        <main class="detail-pane" id="detail-pane">
+          <div class="empty-state">Select an item or press ⌘N to create one.</div>
+        </main>
+      </div>
+
+      <!-- Modal Host (Generator / Health / Settings / Quick-Access Spotlight) -->
+      <div id="modal-backdrop" class="modal-backdrop" hidden>
+        <div id="modal-card" class="modal-card"></div>
+      </div>
+
+      <div id="toast" class="toast" hidden></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

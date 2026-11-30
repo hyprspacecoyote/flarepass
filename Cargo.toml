@@ -1,0 +1,3 @@
+[workspace]
+members = ["core", "mcp", "desktop/src-tauri"]
+resolver = "3"

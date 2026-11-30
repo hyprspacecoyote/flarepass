@@ -1,0 +1,25 @@
+[package]
+name = "flarepass-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Native Flarepass desktop app (macOS, Windows, Pop!_OS Linux) powered by Tauri v2 + flarepass-core"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "6.0"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.33", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+uuid = { version = "1.11", features = ["v4"] }
+flarepass-core = { path = "../../core" }
+zeroize = { version = "1.8", features = ["derive"] }

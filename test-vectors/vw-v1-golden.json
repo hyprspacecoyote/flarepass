@@ -1,0 +1,20 @@
+{
+  "master_key_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "expected_auth_key_b64": "kuGQRHRNTha1SJe2/MoU9D43dniWTz6KRwWPp3vUxQQ=",
+  "wrapped_vault_key": {
+    "version": "vw-v1",
+    "nonce_b64": "AQIDBAUGBwgJCgsM",
+    "ciphertext_b64": "97RRdnhtIdaJlXJggR2J3icxMKH7h6sJ1ccg4tnRM7CYP43kLzVS6dT6AHnknEOZ"
+  },
+  "encrypted_item": {
+    "id": "11111111-1111-4111-8111-111111111111",
+    "revision": 1,
+    "version": "vw-v1",
+    "nonce_b64": "oaKjpKWmp6ipqqus",
+    "ciphertext_b64": "zOl0tFyeSKuHXtzan4ttLtthczupSznoG1tHsmvMsxLIEEZKq0SMsbjoFsoFRcuE48PSQZOw1Jhs0HDa0BzdXidCvGFEjI1mEW/kfycQUMymxZv2oPQ31O2Q1V/iL/ir62oBwprqQzkfXVwiYzzlGI6uBTCn6VaSmKVyVNynpt4iLa9AwmjOKPQgcPwP0AntKVek/B0G7wnv4iLtwIhUYMgfROw57Cug8pqpXnQCzhwDz1ueaWHW4PgsPwVk9utQc1cyGcrcwn0aN3oOQHmiJePAmHVq0SoeA7DbxlF3+N8aQN+s1cl8K1evGVwr2ebEHAzK/2VwCKQUEzWbHCgun8Qiv8x5YQiwGfQo/xE+WjoZ17E9WNzrd1ZNSk4Jdhamqke4efS/I97w9m1ouInElycHIkNnyjBs+msySRTFajFW0AH80OdxPr55qWXPSyHgYU15n3KmvkXVZdEjavFcFeIFzO/CNRxhDxZwszy+6Mo9KA==",
+    "deleted": false,
+    "updated_at": "2026-11-29T00:01:00Z"
+  },
+  "expected_title": "Golden Cross-Platform Item",
+  "expected_password": "correct-horse-battery-staple"
+}

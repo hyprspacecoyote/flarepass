@@ -1,0 +1,16 @@
+name = "flarepass"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+
+# Works out of the box on free *.workers.dev with no custom domain required.
+workers_dev = true
+
+# Optional: uncomment to attach a custom domain later.
+# routes = [{ pattern = "vault.nickgraham.space", custom_domain = true }]
+
+[[d1_databases]]
+binding = "VAULT_DB"
+database_name = "flarepass"
+# Replace with the database_id printed by `npx wrangler d1 create flarepass`.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"

@@ -1,0 +1,643 @@
+use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::crypto::{DecryptedEntry, EncryptedItem, UnlockedKeys, WrappedVaultKey, kdf::KdfParams};
+use crate::error::{Result, VaultError};
+use crate::model::{PasswordHistoryEntry, VaultItem};
+
+// ---------------------------------------------------------------------------
+// Wire DTOs (canonical contract shared with Flarepass/worker)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultMetaPublic {
+    pub initialized: bool,
+    pub version: String,
+    pub kdf: Option<KdfParams>,
+    pub totp_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultMetadata {
+    pub version: String,
+    pub kdf: KdfParams,
+    pub wrapped_vault_key: WrappedVaultKey,
+    pub latest_sync_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitVaultRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_token: Option<String>,
+    pub version: String,
+    pub kdf: KdfParams,
+    pub wrapped_vault_key: WrappedVaultKey,
+    pub auth_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_secret_b32: Option<String>,
+    /// Required when `totp_secret_b32` is provided to prove the authenticator app is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSessionResponse {
+    pub token: String,
+    pub expires_at: u64,
+    pub metadata: VaultMetadata,
+    /// Present when the client passes `since` in `LoginRequest` (1-roundtrip login + delta sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncPullResponse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub auth_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
+    /// Optional local `last_sync_seq` to piggyback delta sync onto the login response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateMasterRequest {
+    pub current_auth_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+    pub new_kdf: KdfParams,
+    pub new_wrapped_vault_key: WrappedVaultKey,
+    pub new_auth_key_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPullResponse {
+    pub latest_sync_seq: u64,
+    pub items: Vec<EncryptedItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutItemRequest {
+    pub expected_revision: u64,
+    pub item_revision: u64,
+    pub version: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    pub deleted: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutItemResponse {
+    pub id: String,
+    pub item_revision: u64,
+    pub sync_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionConflictResponse {
+    pub code: String,
+    pub error: String,
+    pub current_revision: u64,
+    pub server_item: Option<EncryptedItem>,
+}
+
+// ---------------------------------------------------------------------------
+// Transport-Agnostic Client Sync Engine
+// ---------------------------------------------------------------------------
+
+/// Local per-item sync state tracked by every client (extension, desktop, iOS, MCP).
+#[derive(Debug, Clone, Default)]
+pub struct LocalVaultState {
+    pub last_sync_seq: u64,
+    /// Latest known revision per item ID (including tombstones) to detect server rollbacks.
+    pub revisions: HashMap<String, u64>,
+    /// Permanently deleted item IDs (terminal — can never be resurrected by a later pull).
+    pub tombstoned: HashSet<String>,
+    /// Live decrypted items indexed by item ID.
+    pub items: HashMap<String, VaultItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullOutcome {
+    pub upserted_ids: Vec<String>,
+    pub deleted_ids: Vec<String>,
+    pub new_sync_seq: u64,
+}
+
+/// A local offline mutation waiting to be reconciled against a HTTP 409 conflict response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingOp {
+    /// Local create or edit with optional common ancestor (`base`) snapshot.
+    Upsert {
+        base: Option<Box<VaultItem>>,
+        local: Box<VaultItem>,
+    },
+    /// Local permanent deletion (tombstone) initiated at `expected_revision`.
+    Delete { item_id: String, deleted_at: String },
+}
+
+/// Deterministic resolution produced by `SyncEngine::resolve_conflict` on HTTP 409.
+///
+/// Conflict contract (enforced identically across clients):
+/// 1. **Terminal Tombstones**: Once an item UUID is tombstoned (`deleted = true`), it is NEVER
+///    resurrected on that UUID.
+/// 2. **Disjoint Field Edits**: Three-way merge (`base` vs `local` vs `server`) preserves both
+///    devices' non-overlapping field edits with zero dropped fields.
+/// 3. **Same-Field Concurrent Scalar Edits**: Deterministic LWW ordered by
+///    `(updated_at, canonical_content_hash)`. When both devices changed `password` to different
+///    values, the losing password is automatically preserved in `password_history`.
+/// 4. **Collection Fields (`domains`, `tags`, `app_ids`, `attachments`, `password_history`)**:
+///    Deterministically union-merged (deduplicated) so neither device's additions are dropped.
+/// 5. **Edit-vs-Tombstone Races**: The original UUID stays tombstoned; any concurrent unseen live
+///    edit is materialized as a conflict copy under a deterministic fresh UUID so 0 edits are
+///    silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictResolution {
+    /// Both sides deleted the item; accept the server tombstone and stop retrying.
+    AcceptTombstone { item_id: String, server_revision: u64 },
+    /// Server tombstoned the item while local edited it offline.
+    /// Accept the terminal tombstone on `tombstone_id` AND push `conflict_copy` as a new item.
+    AcceptTombstoneAndFork {
+        tombstone_id: String,
+        server_revision: u64,
+        conflict_copy: Box<VaultItem>,
+    },
+    /// Both sides edited the live item; rebase and retry PUT at `server_revision + 1`.
+    MergeAndRetry {
+        merged_item: Box<VaultItem>,
+        server_revision: u64,
+    },
+    /// Local deleted offline while server received a newer live edit.
+    /// Preserve the unseen server edit as `conflict_copy` and rebase the tombstone at `server_revision + 1`.
+    RebaseDeleteWithConflictCopy {
+        tombstone_id: String,
+        server_revision: u64,
+        deleted_at: String,
+        conflict_copy: Box<VaultItem>,
+    },
+}
+
+pub struct SyncEngine;
+
+impl SyncEngine {
+    /// Builds an encrypted `PutItemRequest` for creating or updating `item` at `expected_revision + 1`.
+    pub fn prepare_put(
+        keys: &UnlockedKeys,
+        item: &VaultItem,
+        expected_revision: u64,
+        now_iso: &str,
+    ) -> Result<PutItemRequest> {
+        let next_rev = expected_revision + 1;
+        let enc = keys.encrypt_item(item, next_rev, now_iso)?;
+        Ok(PutItemRequest {
+            expected_revision,
+            item_revision: next_rev,
+            version: enc.version,
+            nonce_b64: enc.nonce_b64,
+            ciphertext_b64: enc.ciphertext_b64,
+            deleted: false,
+            updated_at: enc.updated_at,
+        })
+    }
+
+    /// Builds an authenticated encrypted tombstone `PutItemRequest` at `expected_revision + 1`.
+    pub fn prepare_delete(
+        keys: &UnlockedKeys,
+        item_id: &str,
+        expected_revision: u64,
+        now_iso: &str,
+    ) -> Result<PutItemRequest> {
+        let next_rev = expected_revision + 1;
+        let enc = keys.encrypt_tombstone(item_id, next_rev, now_iso)?;
+        Ok(PutItemRequest {
+            expected_revision,
+            item_revision: next_rev,
+            version: enc.version,
+            nonce_b64: enc.nonce_b64,
+            ciphertext_b64: enc.ciphertext_b64,
+            deleted: true,
+            updated_at: enc.updated_at,
+        })
+    }
+
+    /// Applies a `SyncPullResponse` to `state`, rejecting cursor rollbacks, per-item revision
+    /// rollbacks, and tombstone resurrections (all-or-nothing atomicity).
+    pub fn apply_pull(
+        keys: &UnlockedKeys,
+        state: &mut LocalVaultState,
+        pull: &SyncPullResponse,
+    ) -> Result<PullOutcome> {
+        if pull.latest_sync_seq < state.last_sync_seq {
+            return Err(VaultError::SyncIntegrity(format!(
+                "server sync_seq regressed from {} to {}",
+                state.last_sync_seq, pull.latest_sync_seq
+            )));
+        }
+
+        // Validate and decrypt everything before mutating local state (all-or-nothing).
+        // Track per-item revisions seen within this batch too so a hostile server cannot send
+        // `[rev 2 (tombstone), rev 1 (live)]` in one pull to resurrect a deleted item.
+        let mut staged: Vec<(String, u64, DecryptedEntry)> = Vec::with_capacity(pull.items.len());
+        let mut seen_rev: HashMap<&str, (u64, bool)> = HashMap::with_capacity(pull.items.len());
+
+        for enc in &pull.items {
+            if enc.revision == 0 {
+                return Err(VaultError::SyncIntegrity(format!(
+                    "server sent invalid revision 0 for item {}",
+                    enc.id
+                )));
+            }
+            if let Some(&(prev_batch_rev, _)) = seen_rev.get(enc.id.as_str()) {
+                if enc.revision <= prev_batch_rev {
+                    return Err(VaultError::SyncIntegrity(format!(
+                        "server sent non-monotonic duplicate item {} in batch: prev {}, incoming {}",
+                        enc.id, prev_batch_rev, enc.revision
+                    )));
+                }
+            }
+
+            let prior_local_rev = state.revisions.get(&enc.id).copied();
+            let prior_local_tomb = state.tombstoned.contains(&enc.id)
+                || (prior_local_rev.is_some() && !state.items.contains_key(&enc.id));
+
+            let (effective_rev, effective_tomb) = match seen_rev.get(enc.id.as_str()).copied() {
+                Some((r, t)) => (Some(r), t || prior_local_tomb),
+                None => (prior_local_rev, prior_local_tomb),
+            };
+
+            if let Some(local_rev) = effective_rev {
+                if enc.revision < local_rev {
+                    return Err(VaultError::SyncIntegrity(format!(
+                        "server revision rollback on item {}: local {}, incoming {}",
+                        enc.id, local_rev, enc.revision
+                    )));
+                }
+            }
+            if effective_tomb && !enc.deleted {
+                return Err(VaultError::SyncIntegrity(format!(
+                    "server attempted to resurrect tombstone on item {}",
+                    enc.id
+                )));
+            }
+
+            let entry = keys.decrypt_entry(enc)?;
+            seen_rev.insert(enc.id.as_str(), (enc.revision, enc.deleted || effective_tomb));
+            staged.push((enc.id.clone(), enc.revision, entry));
+        }
+
+        let mut outcome = PullOutcome {
+            upserted_ids: Vec::new(),
+            deleted_ids: Vec::new(),
+            new_sync_seq: pull.latest_sync_seq,
+        };
+
+        for (id, rev, entry) in staged {
+            state.revisions.insert(id.clone(), rev);
+            match entry {
+                DecryptedEntry::Item(item) => {
+                    state.items.insert(id.clone(), *item);
+                    outcome.upserted_ids.push(id);
+                }
+                DecryptedEntry::Tombstone(_) => {
+                    state.items.remove(&id);
+                    state.tombstoned.insert(id.clone());
+                    outcome.deleted_ids.push(id);
+                }
+            }
+        }
+        state.last_sync_seq = pull.latest_sync_seq;
+
+        Ok(outcome)
+    }
+
+    /// Deterministically derives a canonical v4-formatted UUID for a conflict copy so retries
+    /// never create duplicate conflict copies for the same `(source_id, updated_at, title)`.
+    pub fn deterministic_conflict_copy_id(source_id: &str, item: &VaultItem) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"vw-v1:conflict-copy:");
+        hasher.update(source_id.as_bytes());
+        hasher.update(b":");
+        hasher.update(item.updated_at.as_bytes());
+        hasher.update(b":");
+        hasher.update(serde_json::to_vec(item).unwrap_or_default());
+        let hash = hasher.finalize();
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&hash[..16]);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        )
+    }
+
+    /// Deterministically merges two concurrently edited live versions of the same `VaultItem`.
+    pub fn merge_conflicting_items(
+        base: Option<&VaultItem>,
+        local: &VaultItem,
+        server: &VaultItem,
+    ) -> VaultItem {
+        let local_hash = Sha256::digest(serde_json::to_vec(local).unwrap_or_default());
+        let server_hash = Sha256::digest(serde_json::to_vec(server).unwrap_or_default());
+        let local_wins_lww = (local.updated_at.as_str(), local_hash.as_slice())
+            >= (server.updated_at.as_str(), server_hash.as_slice());
+
+        fn pick_field<T: PartialEq + Clone>(
+            base: Option<&T>,
+            local: &T,
+            server: &T,
+            local_wins: bool,
+        ) -> T {
+            if local == server {
+                return local.clone();
+            }
+            if let Some(b) = base {
+                if local == b {
+                    return server.clone();
+                }
+                if server == b {
+                    return local.clone();
+                }
+            }
+            if local_wins { local.clone() } else { server.clone() }
+        }
+
+        fn merge_string_set(a: &[String], b: &[String]) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for s in a.iter().chain(b.iter()) {
+                if seen.insert(s.as_str()) {
+                    out.push(s.clone());
+                }
+            }
+            out
+        }
+
+        let mut merged = if local_wins_lww {
+            local.clone()
+        } else {
+            server.clone()
+        };
+
+        merged.id = server.id.clone();
+        merged.item_type = pick_field(
+            base.map(|b| &b.item_type),
+            &local.item_type,
+            &server.item_type,
+            local_wins_lww,
+        );
+        merged.title = pick_field(
+            base.map(|b| &b.title),
+            &local.title,
+            &server.title,
+            local_wins_lww,
+        );
+        merged.username = pick_field(
+            base.map(|b| &b.username),
+            &local.username,
+            &server.username,
+            local_wins_lww,
+        );
+        merged.password = pick_field(
+            base.map(|b| &b.password),
+            &local.password,
+            &server.password,
+            local_wins_lww,
+        );
+        merged.totp = pick_field(
+            base.map(|b| &b.totp),
+            &local.totp,
+            &server.totp,
+            local_wins_lww,
+        );
+        merged.card = pick_field(
+            base.map(|b| &b.card),
+            &local.card,
+            &server.card,
+            local_wins_lww,
+        );
+        merged.identity = pick_field(
+            base.map(|b| &b.identity),
+            &local.identity,
+            &server.identity,
+            local_wins_lww,
+        );
+        merged.ssh_key = pick_field(
+            base.map(|b| &b.ssh_key),
+            &local.ssh_key,
+            &server.ssh_key,
+            local_wins_lww,
+        );
+        merged.favorite = pick_field(
+            base.map(|b| &b.favorite),
+            &local.favorite,
+            &server.favorite,
+            local_wins_lww,
+        );
+        merged.preferred_for_domain = pick_field(
+            base.map(|b| &b.preferred_for_domain),
+            &local.preferred_for_domain,
+            &server.preferred_for_domain,
+            local_wins_lww,
+        );
+        // Never let a concurrent edit relax a stricter `agent_policy` (Deny > Prompt > Allow).
+        merged.agent_policy = match (local.agent_policy, server.agent_policy) {
+            (crate::model::AgentPolicy::Deny, _) | (_, crate::model::AgentPolicy::Deny) => {
+                crate::model::AgentPolicy::Deny
+            }
+            (crate::model::AgentPolicy::Prompt, _) | (_, crate::model::AgentPolicy::Prompt) => {
+                crate::model::AgentPolicy::Prompt
+            }
+            _ => crate::model::AgentPolicy::Allow,
+        };
+        merged.notes = pick_field(
+            base.map(|b| &b.notes),
+            &local.notes,
+            &server.notes,
+            local_wins_lww,
+        );
+        merged.trashed_at = pick_field(
+            base.map(|b| &b.trashed_at),
+            &local.trashed_at,
+            &server.trashed_at,
+            local_wins_lww,
+        );
+        merged.last_used_at = match (&local.last_used_at, &server.last_used_at) {
+            (Some(a), Some(b)) => Some(a.max(b).clone()),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        merged.created_at = local
+            .created_at
+            .as_str()
+            .min(server.created_at.as_str())
+            .to_string();
+        merged.updated_at = local
+            .updated_at
+            .as_str()
+            .max(server.updated_at.as_str())
+            .to_string();
+
+        // Three-way set merge when `base` is known (respecting intentional removals on either device),
+        // falling back to union merge when `base` is absent.
+        let (first, second) = if local_wins_lww {
+            (local, server)
+        } else {
+            (server, local)
+        };
+        let merge_str_3way = |b: Option<&[String]>, first: &[String], second: &[String]| -> Vec<String> {
+            let mut out = merge_string_set(first, second);
+            if let Some(base_vals) = b {
+                let fset: HashSet<&str> = first.iter().map(String::as_str).collect();
+                let sset: HashSet<&str> = second.iter().map(String::as_str).collect();
+                let removed: HashSet<&str> = base_vals
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|v| !fset.contains(v) || !sset.contains(v))
+                    .collect();
+                out.retain(|v| !removed.contains(v.as_str()));
+            }
+            out
+        };
+        merged.domains = merge_str_3way(base.map(|b| b.domains.as_slice()), &first.domains, &second.domains);
+        merged.tags = merge_string_set(&first.tags, &second.tags);
+        merged.app_ids = merge_str_3way(base.map(|b| b.app_ids.as_slice()), &first.app_ids, &second.app_ids);
+
+        // Merge password history AND preserve any losing concurrent password so no secret is ever lost.
+        let mut hist: Vec<PasswordHistoryEntry> = Vec::new();
+        let mut seen_pw = HashSet::new();
+        if let (Some(lp), Some(sp)) = (
+            local.password.as_deref().filter(|p| !p.is_empty()),
+            server.password.as_deref().filter(|p| !p.is_empty()),
+        ) {
+            if lp != sp {
+                let (loser_pw, loser_ts) = if merged.password.as_deref() == Some(lp) {
+                    (sp, server.updated_at.as_str())
+                } else {
+                    (lp, local.updated_at.as_str())
+                };
+                seen_pw.insert(loser_pw.to_string());
+                hist.push(PasswordHistoryEntry {
+                    password: loser_pw.to_string(),
+                    changed_at: loser_ts.to_string(),
+                });
+            }
+        }
+        for entry in first
+            .password_history
+            .iter()
+            .chain(second.password_history.iter())
+        {
+            if merged.password.as_deref() != Some(entry.password.as_str())
+                && seen_pw.insert(entry.password.clone())
+            {
+                hist.push(entry.clone());
+            }
+        }
+        hist.truncate(20);
+        merged.password_history = hist;
+
+        // Union-merge attachments by attachment ID.
+        let mut att_seen = HashSet::new();
+        let mut merged_att = Vec::new();
+        for att in first.attachments.iter().chain(second.attachments.iter()) {
+            if att_seen.insert(att.id.as_str()) {
+                merged_att.push(att.clone());
+            }
+        }
+        merged.attachments = merged_att;
+
+        // Union-merge passkeys by credential_id.
+        let mut pk_seen = HashSet::new();
+        let mut merged_pk = Vec::new();
+        for pk in first.passkeys.iter().chain(second.passkeys.iter()) {
+            if pk_seen.insert(pk.credential_id.as_str()) {
+                merged_pk.push(pk.clone());
+            }
+        }
+        merged.passkeys = merged_pk;
+
+        // Union-merge URI match rules (deduplicated by uri + match_mode).
+        let mut uri_seen = HashSet::new();
+        let mut merged_uris = Vec::new();
+        for rule in first.uris.iter().chain(second.uris.iter()) {
+            let key = (rule.uri.as_str(), rule.match_mode as u8);
+            if uri_seen.insert(key) {
+                merged_uris.push(rule.clone());
+            }
+        }
+        merged.uris = merged_uris;
+
+        // Union-merge custom fields by label (LWW winner takes precedence on same label).
+        let mut cf_seen = HashSet::new();
+        let mut merged_cf = Vec::new();
+        for field in first.custom_fields.iter().chain(second.custom_fields.iter()) {
+            if cf_seen.insert(field.label.as_str()) {
+                merged_cf.push(field.clone());
+            }
+        }
+        merged.custom_fields = merged_cf;
+
+        merged
+    }
+
+    /// Resolves a HTTP 409 conflict between a pending offline operation and the server's decrypted entry.
+    pub fn resolve_conflict(
+        pending: PendingOp,
+        server_revision: u64,
+        server_entry: &DecryptedEntry,
+    ) -> ConflictResolution {
+        match (pending, server_entry) {
+            (PendingOp::Delete { item_id, .. }, DecryptedEntry::Tombstone(_)) => {
+                ConflictResolution::AcceptTombstone {
+                    item_id,
+                    server_revision,
+                }
+            }
+            (PendingOp::Upsert { local, .. }, DecryptedEntry::Tombstone(tomb)) => {
+                let mut copy = *local;
+                copy.id = Self::deterministic_conflict_copy_id(&tomb.id, &copy);
+                if !copy.title.ends_with(" (Conflict Copy)") {
+                    copy.title = format!("{} (Conflict Copy)", copy.title);
+                }
+                ConflictResolution::AcceptTombstoneAndFork {
+                    tombstone_id: tomb.id.clone(),
+                    server_revision,
+                    conflict_copy: Box::new(copy),
+                }
+            }
+            (PendingOp::Upsert { base, local }, DecryptedEntry::Item(server)) => {
+                let merged = Self::merge_conflicting_items(base.as_deref(), &local, server);
+                ConflictResolution::MergeAndRetry {
+                    merged_item: Box::new(merged),
+                    server_revision,
+                }
+            }
+            (
+                PendingOp::Delete {
+                    item_id,
+                    deleted_at,
+                },
+                DecryptedEntry::Item(server),
+            ) => {
+                let mut copy = (**server).clone();
+                copy.id = Self::deterministic_conflict_copy_id(&item_id, &copy);
+                if !copy.title.ends_with(" (Conflict Copy)") {
+                    copy.title = format!("{} (Conflict Copy)", copy.title);
+                }
+                ConflictResolution::RebaseDeleteWithConflictCopy {
+                    tombstone_id: item_id,
+                    server_revision,
+                    deleted_at,
+                    conflict_copy: Box::new(copy),
+                }
+            }
+        }
+    }
+}

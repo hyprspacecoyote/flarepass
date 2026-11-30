@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Deep warm obsidian app-icon tile -->
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#262320"/>
+      <stop offset="100%" stop-color="#141210"/>
+    </linearGradient>
+
+    <!-- Cloudflare Orange primary gradient -->
+    <linearGradient id="cf-orange" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#FAAD3F"/>
+      <stop offset="48%" stop-color="#F6821F"/>
+      <stop offset="100%" stop-color="#E05A00"/>
+    </linearGradient>
+
+    <!-- Deeper Cloudflare Orange for right split half -->
+    <linearGradient id="cf-orange-deep" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F6821F"/>
+      <stop offset="100%" stop-color="#D94E00"/>
+    </linearGradient>
+
+    <!-- Warm white for left split half -->
+    <linearGradient id="cf-light" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F7EDE3"/>
+    </linearGradient>
+
+    <!-- Subtle inner glow on top edge of squircle -->
+    <linearGradient id="rim-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FAAD3F" stop-opacity="0.35"/>
+      <stop offset="35%" stop-color="#F6821F" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow under shield -->
+    <filter id="shield-shadow" x="-15%" y="-12%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Clip paths for clean vertical split down x=512 -->
+    <clipPath id="clip-left">
+      <rect x="0" y="0" width="512" height="1024"/>
+    </clipPath>
+    <clipPath id="clip-right">
+      <rect x="512" y="0" width="512" height="1024"/>
+    </clipPath>
+
+    <!-- Classic Bitwarden inner shield silhouette -->
+    <path id="inner-shield" d="M 512 228 L 722 228 C 734 228 742 236 742 248 L 742 492 C 742 630 638 730 512 790 C 386 730 282 630 282 492 L 282 248 C 282 236 290 228 302 228 Z"/>
+
+    <!-- Minimal geometric Cloudflare-inspired cloud mark centered across x=512 -->
+    <path id="cf-cloud" d="
+      M 374 568
+      L 648 568
+      C 679 568 704 544 704 514
+      C 704 486 683 463 655 460
+      C 648 414 608 380 560 380
+      C 526 380 495 398 478 426
+      C 468 419 456 416 443 416
+      C 409 416 381 443 380 477
+      C 350 482 328 506 328 535
+      C 328 555 348 568 374 568 Z"/>
+  </defs>
+
+  <!-- App Icon Squircle -->
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#bg-grad)"/>
+  <rect x="35" y="35" width="954" height="954" rx="213" fill="none" stroke="url(#rim-grad)" stroke-width="6"/>
+
+  <!-- Subtle warm radial ambient glow behind shield -->
+  <circle cx="512" cy="480" r="320" fill="#F6821F" opacity="0.11"/>
+
+  <!-- Bitwarden-remixed Cloudflare Shield -->
+  <g filter="url(#shield-shadow)">
+    <!-- Outer thick Cloudflare Orange shield frame -->
+    <path d="M 512 152 L 776 152 C 802 152 818 168 818 194 L 818 498 C 818 672 686 796 512 874 C 338 796 206 672 206 498 L 206 194 C 206 168 222 152 248 152 Z"
+          fill="url(#cf-orange)"/>
+
+    <!-- Inner shield: Left half bright Cloudflare white, Right half Cloudflare orange (Bitwarden split) -->
+    <use href="#inner-shield" fill="url(#cf-light)" clip-path="url(#clip-left)"/>
+    <use href="#inner-shield" fill="url(#cf-orange-deep)" clip-path="url(#clip-right)"/>
+
+    <!-- Counter-changed Cloudflare cloud bridging the split: orange on white left, white on orange right -->
+    <use href="#cf-cloud" fill="url(#cf-orange)" clip-path="url(#clip-left)"/>
+    <use href="#cf-cloud" fill="url(#cf-light)" clip-path="url(#clip-right)"/>
+  </g>
+</svg>

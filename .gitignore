@@ -1,0 +1,9 @@
+node_modules/
+target/
+dist/
+dist-release/
+.wrangler/
+.dev.vars
+.build/
+.swiftpm/
+.DS_Store
