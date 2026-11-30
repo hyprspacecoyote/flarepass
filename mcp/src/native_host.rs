@@ -183,7 +183,7 @@ pub fn run_native_host(store: &LocalStore) -> Result<()> {
             "ping" => NativeResponse {
                 ok: true,
                 error: None,
-                data: Some(json!({ "host": NATIVE_HOST_NAME, "version": "0.1.0" })),
+                data: Some(json!({ "host": NATIVE_HOST_NAME, "version": env!("CARGO_PKG_VERSION") })),
             },
             "unlock_with_biometrics" => {
                 let reason = req

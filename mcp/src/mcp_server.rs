@@ -94,7 +94,7 @@ where
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "flarepass-mcp", "version": "0.1.0" },
+                "serverInfo": { "name": "flarepass-mcp", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "Flarepass holds the user's logins, API keys and 2FA codes. To give an API key to a shell command, prefer running it through `flarepass run --env VAR=\"<item title or id>\" -- <command>` so the secret goes straight into the process environment and never appears in this conversation. Use vault_search to find item titles and IDs. Use vault_get_secret only when you truly need the value itself."
             }
         }),
