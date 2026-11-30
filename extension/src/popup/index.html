@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
+    <div class="chrome">
     <header class="topbar">
       <div class="brand">
         <span class="brand-dot" aria-hidden="true"></span>
@@ -25,6 +26,7 @@
       <button class="tab-btn" data-tab="trash">Trash</button>
       <button class="tab-btn" data-tab="settings">Settings</button>
     </nav>
+    </div>
 
     <main id="view-unlock" class="panel">
       <div id="quick-unlock-box" class="stack" hidden>
@@ -80,13 +82,15 @@
     <main id="view-generate" class="panel" hidden>
       <div class="stack">
         <div class="row">
-          <button id="gen-mode-pw" class="btn-secondary active" type="button">Password</button>
-          <button id="gen-mode-phrase" class="btn-secondary" type="button">Passphrase</button>
+          <div class="segmented" role="group" aria-label="Generator type">
+            <button id="gen-mode-pw" class="active" type="button">Password</button>
+            <button id="gen-mode-phrase" type="button">Passphrase</button>
+          </div>
           <span id="gen-entropy" class="badge-muted"></span>
         </div>
         <div class="gen-output-box">
           <code id="gen-output" class="gen-output"></code>
-          <div class="row">
+          <div class="row gen-actions">
             <button id="btn-gen-refresh" class="icon-btn" type="button">Regen</button>
             <button id="btn-gen-copy" class="btn-primary" type="button">Copy</button>
           </div>

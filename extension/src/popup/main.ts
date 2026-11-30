@@ -57,14 +57,28 @@ function showTab(name: keyof typeof views) {
   tabbar.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
 }
 
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
 function showVaultToast(msg: string) {
   vaultStatus.textContent = msg;
   vaultStatus.hidden = false;
-  setTimeout(() => { vaultStatus.hidden = true; }, 2600);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { vaultStatus.hidden = true; }, 2200);
 }
 
-function makeCard(titleText: string, subText: string, actions: Node[], preferred = false) {
+/** Rounded letter badge; the hue comes from the name so each site keeps its color. */
+function avatar(name: string): HTMLElement {
+  const label = name.replace(/^(https?:\/\/)?(www\.)?/i, "").trim();
+  let h = 0;
+  for (const ch of label.toLowerCase()) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const a = el("span", "avatar", (label.match(/[\p{L}\p{N}]/u)?.[0] ?? "•").toUpperCase());
+  a.style.setProperty("--hue", String(h % 360));
+  a.setAttribute("aria-hidden", "true");
+  return a;
+}
+
+function makeCard(titleText: string, subText: string, actions: Node[], preferred = false, badge?: string) {
   const card = el("div", `item-card${preferred ? " preferred" : ""}`);
+  if (badge !== undefined) card.append(avatar(badge));
   const meta = el("div", "item-meta");
   if (titleText) meta.append(el("div", "item-title", titleText));
   if (subText) meta.append(el("div", "item-sub", subText));
@@ -94,42 +108,46 @@ function renderItemCard(item: ItemSummary, fillMode: "match" | "force" | "none")
   if (item.has_totp) {
     actions.push(iconChip("code", "Copy 2FA code", async (b) => {
       const r = await sendBg<{ ok: boolean; effective_code?: string; rolled_over?: boolean }>({ type: "GET_TOTP", id: item.id });
-      if (r.ok && r.effective_code) { await copyBg(r.effective_code); flashCheck(b, 1200); }
+      if (r.ok && r.effective_code) { await copyBg(r.effective_code); flashCheck(b, 1200); showVaultToast(r.rolled_over ? "Next 2FA code copied" : "2FA code copied"); }
     }));
   }
   if (item.has_password) {
     actions.push(iconChip("key", "Copy password", async (b) => {
       const r = await sendBg<{ ok: boolean; password?: string }>({ type: "GET_ITEM_SECRET", id: item.id });
-      if (r.ok && r.password) { await copyBg(r.password); flashCheck(b); }
+      if (r.ok && r.password) { await copyBg(r.password); flashCheck(b); showVaultToast("Password copied"); }
     }));
   }
   actions.push(iconChip("trash", "Move to trash", async () => { await sendBg({ type: "TRASH_ITEM", id: item.id }); await refreshItems(); }, "icon-chip quiet danger"));
-  return makeCard(item.title + (item.passkey_count > 0 ? " · PK" : ""), item.username || item.domains[0] || item.type, actions, item.preferred_for_domain);
+  const card = makeCard(item.title + (item.passkey_count > 0 ? " · passkey" : ""), item.username || item.domains[0] || item.type, actions, item.preferred_for_domain, item.domains[0] || item.title);
+  card.tabIndex = 0;
+  card.classList.add("vault-row");
+  return card;
 }
 
+let renderGeneration = 0;
 async function refreshItems() {
+  const gen = ++renderGeneration;
   const query = $<HTMLInputElement>("input-search").value;
   const res = await sendBg<{ ok: boolean; matched: ItemSummary[]; results: ItemSummary[] }>({ type: "QUERY_ITEMS", url: currentTabUrl, query });
-  if (!res.ok) return;
+  if (!res.ok || gen !== renderGeneration) return; // a newer search is already on its way
   const matchedIds = new Set(res.matched.map((i) => i.id));
   const showMatched = res.matched.length > 0 && !query;
   $("section-matched").hidden = !showMatched;
   $("list-matched").replaceChildren(...(showMatched ? res.matched.map((i) => renderItemCard(i, "match")) : []));
-  const shown = res.results.slice(0, 40);
-  $("list-all").replaceChildren(
-    ...(shown.length
-      ? shown.map((i) =>
-          renderItemCard(
-            i,
-            !currentTabUrl
-              ? "none"
-              : matchedIds.has(i.id) || i.type === "card" || i.type === "identity"
-                ? "match"
-                : "force",
-          ),
-        )
-      : [el("p", "item-sub", "No matching items.")]),
-  );
+  const fillModeFor = (i: ItemSummary): "match" | "force" | "none" =>
+    !currentTabUrl ? "none" : matchedIds.has(i.id) || i.type === "card" || i.type === "identity" ? "match" : "force";
+  const list = $("list-all");
+  if (!res.results.length) {
+    list.replaceChildren(el("p", "empty-state", query ? "No matches" : "No logins yet"));
+    return;
+  }
+  // Draw the first screenful now and the rest in chunks, so big vaults open instantly.
+  list.replaceChildren(...res.results.slice(0, 60).map((i) => renderItemCard(i, fillModeFor(i))));
+  for (let start = 60; start < res.results.length; start += 250) {
+    await new Promise(requestAnimationFrame);
+    if (gen !== renderGeneration) return; // a newer search replaced this list
+    list.append(...res.results.slice(start, start + 250).map((i) => renderItemCard(i, fillModeFor(i))));
+  }
 }
 
 function renderGenHistory(history: GeneratorHistoryEntry[]) {
@@ -158,18 +176,28 @@ async function runGenerate() {
   renderGenHistory(res.history);
 }
 
+/** Zero reads muted; a problem count takes the warn or bad color. */
+function setStat(id: string, n: number, tone: "warn" | "bad") {
+  const box = $(id).parentElement!;
+  $(id).textContent = String(n);
+  box.classList.toggle("zero", n === 0);
+  box.classList.toggle(tone, n > 0);
+}
+
 async function refreshHealth() {
   const r = await sendBg<{ ok: boolean; weakIds: string[]; reusedGroups: string[][]; no2faIds: string[] }>({ type: "GET_HEALTH" });
   if (!r.ok) return;
-  $("stat-weak").textContent = String(r.weakIds.length);
-  $("stat-reused").textContent = String(r.reusedGroups.flat().length);
-  $("stat-no2fa").textContent = String(r.no2faIds.length);
+  setStat("stat-weak", r.weakIds.length, "warn");
+  setStat("stat-reused", r.reusedGroups.flat().length, "warn");
+  setStat("stat-no2fa", r.no2faIds.length, "warn");
 }
 
 async function refreshTrash() {
   const res = await sendBg<{ ok: boolean; results: ItemSummary[] }>({ type: "QUERY_ITEMS", trashed: true });
   const list = $("list-trash");
-  if (!res.ok || !res.results.length) return list.replaceChildren(el("p", "item-sub", "Trash is empty."));
+  const empty = !res.ok || !res.results.length;
+  $<HTMLButtonElement>("btn-empty-trash").disabled = empty;
+  if (empty) return list.replaceChildren(el("p", "empty-state", "Trash is empty"));
   list.replaceChildren(
     ...res.results.map((i) => makeCard(i.title, i.username || i.domains[0] || "Trashed", [
       iconChip("restore", "Restore", async () => { await sendBg({ type: "RESTORE_ITEM", id: i.id }); await refreshTrash(); }, "icon-chip primary"),
@@ -206,6 +234,7 @@ async function updateSetting(patch: Partial<ExtensionSettings>) {
 async function refreshSessions() {
   const r = await sendBg<{ ok: boolean; sessions?: Array<{ id: string; device_label: string; created_at: number; is_current: boolean }>; error?: string }>({ type: "LIST_SESSIONS" });
   if (!r.ok || !r.sessions) { $("list-sessions").replaceChildren(); return; }
+  $("btn-revoke-others").hidden = r.sessions.length <= 1;
   $("list-sessions").replaceChildren(
     ...r.sessions.map((s) =>
       makeCard(
@@ -233,7 +262,7 @@ async function init() {
   }
   if (status.settings) hydrateSettingsForm(status.settings);
   $("btn-sync").dataset.count = status.pendingCount ? String(status.pendingCount) : "";
-  if (status.unlocked) { showTab("vault"); await refreshItems(); }
+  if (status.unlocked) { showTab("vault"); await refreshItems(); $<HTMLInputElement>("input-search").focus(); }
   else {
     showTab("unlock");
     const bio = Boolean(status.settings?.biometric_unlock_enabled), pin = Boolean(status.hasPin);
@@ -414,7 +443,7 @@ $("btn-hibp").onclick = async () => {
   const r = await sendBg<{ ok: boolean; breached?: Record<string, number>; error?: string }>({ type: "RUN_HIBP_CHECK" });
   if (!r.ok) { healthStatus.textContent = r.error || "HIBP check failed"; return; }
   const n = Object.keys(r.breached ?? {}).length;
-  $("stat-breached").textContent = String(n);
+  setStat("stat-breached", n, "bad");
   healthStatus.textContent = n === 0 ? "0 breached passwords found." : `${n} password(s) appeared in known breaches.`;
 };
 $("btn-empty-trash").onclick = async () => { await sendBg({ type: "EMPTY_TRASH" }); await refreshTrash(); };
@@ -510,6 +539,31 @@ $("btn-disable-2fa").onclick = async () => {
   cur.value = "";
   setStatus(r.ok ? "Vault login 2FA disabled." : r.error || "Failed");
 };
+
+// Keyboard: arrows move between vault rows, Enter fills (or copies the password).
+function vaultRows(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>("#view-vault .vault-row")).filter((r) => r.offsetParent !== null);
+}
+function activateRow(row: HTMLElement) {
+  const primary = row.querySelector<HTMLButtonElement>(".icon-chip.primary") ?? row.querySelector<HTMLButtonElement>('.icon-chip[aria-label="Copy password"]');
+  primary?.click();
+}
+$("view-vault").addEventListener("keydown", (e) => {
+  const rows = vaultRows();
+  if (!rows.length) return;
+  const target = e.target as HTMLElement;
+  const idx = rows.indexOf(target);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (idx === -1) { if (e.key === "ArrowDown") rows[0]?.focus(); return; }
+    const next = idx + (e.key === "ArrowDown" ? 1 : -1);
+    if (next < 0) $("input-search").focus();
+    else rows[Math.min(next, rows.length - 1)]?.focus();
+  } else if (e.key === "Enter" && (idx !== -1 || target.id === "input-search")) {
+    e.preventDefault();
+    activateRow(idx !== -1 ? rows[idx]! : rows[0]!);
+  }
+});
 
 setIcon($("btn-sync"), "sync", "Sync");
 setIcon($("btn-lock"), "lock", "Lock");
