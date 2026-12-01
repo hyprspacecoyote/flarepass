@@ -377,7 +377,8 @@ body {
   background: var(--active-bg);
 }
 
+/* Above the pinned Save bar so it never covers its buttons. */
 #toast {
-  right: 16px;
-  bottom: 16px;
+  right: 20px;
+  bottom: 68px;
 }

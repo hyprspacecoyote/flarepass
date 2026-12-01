@@ -324,6 +324,8 @@ async function renderDetail(item: VaultItem): Promise<void> {
   const uriRules: UriRule[] = item.uris?.length
     ? item.uris.map((u) => ({ ...u }))
     : item.domains.map((d) => ({ uri: d, match_mode: "base_domain" as UriMatchMode }));
+  // A new login starts with one empty website row to fill in.
+  if (uriRules.length === 0 && (item.type === "login" || item.type === "api_key")) uriRules.push({ uri: "", match_mode: "base_domain" });
   const customFields: CustomField[] = (item.custom_fields ?? []).map((f) => ({ ...f }));
   const isLogin = item.type === "login" || item.type === "api_key";
 
