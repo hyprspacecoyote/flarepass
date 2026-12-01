@@ -484,6 +484,52 @@ async fn install_session_and_sync(
 
 /// Pushes an item mutation to the Worker. Returns `Ok(true)` if pushed online, or `Ok(false)` if
 /// queued offline in `pending_ops` due to a transient/network error.
+/// Queues an encrypted offline mutation, recording the server revision and copy it was made
+/// against (a later edit to an already-queued item keeps the first ones) for `plan_flush`.
+fn queue_mutation(rt: &SharedRuntime, id: &str, item: Option<VaultItem>, req: &PutItemRequest) -> Result<bool, String> {
+    let id = id.to_string();
+    rt.with_session(|conn, _, sess| {
+        let queued = match item.clone() {
+            Some(it) => QueuedOp::Upsert {
+                base_revision: req.expected_revision,
+                base: sess.vault_state.items.get(&id).cloned(),
+                item: it,
+            },
+            None => QueuedOp::Delete {
+                base_revision: req.expected_revision,
+                item_id: id.clone(),
+                deleted_at: req.updated_at.clone(),
+            },
+        };
+        pending_ops::enqueue(conn, &sess.keys, &id, &queued)?;
+        match item {
+            Some(it) => {
+                sess.pending_deletes.remove(&id);
+                sess.vault_state.items.insert(id.clone(), it);
+            }
+            None => {
+                // Hide in UI via `pending_deletes` without polluting server-confirmed `tombstoned`.
+                sess.pending_deletes.insert(id.clone());
+            }
+        }
+        sess.rebuild_indexes();
+        Ok(false)
+    })
+}
+
+/// Saves or deletes now, unless an edit to the item is still queued: then the new edit joins the
+/// queue (keeping the first edit's base) and the queue is flushed, so it goes through
+/// `plan_flush` and never overwrites a change from another device that was pulled meanwhile.
+async fn save_or_queue(rt: &SharedRuntime, id: String, req: PutItemRequest, item: Option<VaultItem>) -> Result<(), String> {
+    let queued = rt.with_session(|conn, _, _| Ok(pending_ops::has(conn, &id)))?;
+    if queued {
+        queue_mutation(rt, &id, item, &req)?;
+        flush_pending_ops(rt).await.map(|_| ())
+    } else {
+        push_item_mutation(rt, id, req, item).await.map(|_| ())
+    }
+}
+
 async fn push_item_mutation(
     rt: &SharedRuntime,
     id: String,
@@ -529,7 +575,6 @@ async fn push_item_mutation(
         Ok(put_res) => {
             let conn = rt.db()?;
             upsert_encrypted_item(&conn, &enc)?;
-            pending_ops::delete(&conn, &id);
             if put_res.sync_seq == prev_seq + 1 {
                 set_cfg(&conn, "last_sync_seq", &put_res.sync_seq.to_string())?;
             }
@@ -552,36 +597,7 @@ async fn push_item_mutation(
             }
             Ok(true)
         }
-        Err((true, _offline_err)) => {
-            // Queue encrypted offline mutation (recording base_revision & base item for 3-way conflict resolution).
-            rt.with_session(|conn, _, sess| {
-                let queued = match item.clone() {
-                    Some(it) => QueuedOp::Upsert {
-                        base_revision: req.expected_revision,
-                        base: sess.vault_state.items.get(&id).cloned(),
-                        item: it,
-                    },
-                    None => QueuedOp::Delete {
-                        base_revision: req.expected_revision,
-                        item_id: id.clone(),
-                        deleted_at: req.updated_at.clone(),
-                    },
-                };
-                pending_ops::enqueue(conn, &sess.keys, &id, &queued)?;
-                match item {
-                    Some(it) => {
-                        sess.pending_deletes.remove(&id);
-                        sess.vault_state.items.insert(id.clone(), it);
-                    }
-                    None => {
-                        // Hide in UI via `pending_deletes` without polluting server-confirmed `tombstoned`.
-                        sess.pending_deletes.insert(id.clone());
-                    }
-                }
-                sess.rebuild_indexes();
-                Ok(false)
-            })
-        }
+        Err((true, _offline_err)) => queue_mutation(rt, &id, item, &req),
         Err((false, err)) => Err(err),
     }
 }
@@ -1030,7 +1046,7 @@ async fn flush_pending_ops(rt: &SharedRuntime) -> Result<usize, String> {
         let op_opt = rt.with_session(|_, _, sess| Ok(pending_ops::decrypt_op(&sess.keys, &row)))?;
         let Some(op) = op_opt else {
             if let Ok(conn) = rt.db() {
-                pending_ops::delete(&conn, &row.item_id);
+                pending_ops::delete_op(&conn, &row);
             }
             continue;
         };
@@ -1050,9 +1066,15 @@ async fn flush_pending_ops(rt: &SharedRuntime) -> Result<usize, String> {
             }
         }
         if all_pushed_online {
-            if let Ok(conn) = rt.db() {
-                pending_ops::delete(&conn, &row.item_id);
-            }
+            let _ = rt.with_session(|conn, _, sess| {
+                pending_ops::delete_op(conn, &row);
+                // An edit queued while this one was in flight now builds on what just landed.
+                if pending_ops::has(conn, &row.item_id) {
+                    let rev = sess.vault_state.revisions.get(&row.item_id).copied().unwrap_or(0);
+                    pending_ops::rebase(conn, &sess.keys, &row.item_id, rev, sess.vault_state.items.get(&row.item_id).cloned())?;
+                }
+                Ok(())
+            });
             if let Ok(mut guard) = rt.unlocked.lock() {
                 if let Some(sess) = guard.as_mut() {
                     sess.pending_deletes.remove(&row.item_id);
@@ -1205,7 +1227,7 @@ async fn save_item(state: State<'_, AppState>, mut item: VaultItem) -> Result<()
         item.updated_at = now.clone();
         SyncEngine::prepare_put(&sess.keys, &item, expected, &now).map_err(|e| e.to_string())
     })?;
-    push_item_mutation(&state.0, item.id.clone(), req, Some(item)).await.map(|_| ())
+    save_or_queue(&state.0, item.id.clone(), req, Some(item)).await
 }
 
 #[tauri::command]
@@ -1228,7 +1250,7 @@ async fn delete_item_permanently(state: State<'_, AppState>, id: String) -> Resu
         let expected = sess.vault_state.revisions.get(&id).copied().unwrap_or(0);
         SyncEngine::prepare_delete(&sess.keys, &id, expected, &Utc::now().to_rfc3339()).map_err(|e| e.to_string())
     })?;
-    push_item_mutation(&state.0, id, req, None).await.map(|_| ())
+    save_or_queue(&state.0, id, req, None).await
 }
 
 #[tauri::command]

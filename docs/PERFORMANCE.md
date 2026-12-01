@@ -20,9 +20,9 @@ BENCH_EXT_DIR=<other>/extension/dist/chrome npm run bench:run   # any other buil
 
 | | 73b505f | this branch | target | |
 | --- | ---: | ---: | ---: | --- |
-| (a) popup → list | 87 ms (p90 91) | **24 ms** (p90 27–67 over runs) | < 50 ms | 3.6× |
+| (a) popup → list | 87 ms (p90 91) | **24 ms** (p90 26–74 over runs: an occasional slow popup start) | < 50 ms | 3.6× |
 | (b) unlock, excluding Argon2id | 167 ms (p90 168) | **121 ms** (p90 127) | < 300 ms | 1.4× |
-| (c) search keystroke | 58 ms (p90 64, max 85) | **11.6 ms** (p90 17.7, max 26.5) | < 16 ms | 5× |
+| (c) search keystroke | 58 ms (p90 64, max 85) | **11.6 ms** (p90 17–18, max 26–38 over runs) | < 16 ms | 5× |
 | before the login request: Argon2id (64 MiB, 3 passes, 1 lane) + HKDF | 101 ms (hash-wasm) | 79 ms (Rust in WebAssembly) | params unchanged | |
 
 **Where a keystroke's time goes.** (c) meets the target at the median but not at p90. A query

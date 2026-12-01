@@ -187,18 +187,56 @@ pub enum ConflictResolution {
     },
 }
 
-/// Union of `first` then `second` (deduplicated by `key`, first wins), minus every key that is
-/// in `base` but missing from either side.
-fn merge_keyed<T: Clone, K: Eq + std::hash::Hash>(base: Option<&[T]>, first: &[T], second: &[T], key: impl Fn(&T) -> K) -> Vec<T> {
+/// Merges two versions of a collection whose entries have an identity (`keys` gives each entry's
+/// key, in order). Without `base`: a union, `first`'s entry winning on a shared key. With `base`:
+/// an entry either side removed stays removed, and for an entry both sides kept, the side that
+/// changed it from `base` wins (`first` when both did).
+fn merge_keyed<T: Clone + PartialEq, K: Eq + std::hash::Hash + Clone>(
+    base: Option<&[T]>,
+    first: &[T],
+    second: &[T],
+    keys: impl Fn(&[T]) -> Vec<K>,
+) -> Vec<T> {
+    let index = |list: &[T]| -> std::collections::HashMap<K, T> { keys(list).into_iter().zip(list.iter().cloned()).collect() };
+    let (f, sec) = (index(first), index(second));
+    let b = base.map(index);
     let mut seen = HashSet::new();
-    let mut out: Vec<T> = first.iter().chain(second).filter(|x| seen.insert(key(x))).cloned().collect();
-    if let Some(base) = base {
-        let in_first: HashSet<K> = first.iter().map(&key).collect();
-        let in_second: HashSet<K> = second.iter().map(&key).collect();
-        let removed: HashSet<K> = base.iter().map(&key).filter(|k| !in_first.contains(k) || !in_second.contains(k)).collect();
-        out.retain(|x| !removed.contains(&key(x)));
+    let mut out = Vec::new();
+    for k in keys(first).into_iter().chain(keys(second)) {
+        if !seen.insert(k.clone()) {
+            continue;
+        }
+        let (in_f, in_s) = (f.get(&k), sec.get(&k));
+        let in_b = b.as_ref().and_then(|b| b.get(&k));
+        let chosen = match (in_f, in_s) {
+            (Some(x), Some(y)) if x == y => Some(x),
+            (Some(x), Some(y)) => match in_b {
+                Some(orig) if x == orig => Some(y),
+                _ => Some(x),
+            },
+            // Present on one side only: removed by the other if `base` had it.
+            (Some(x), None) | (None, Some(x)) => if in_b.is_some() && b.is_some() { None } else { Some(x) },
+            (None, None) => None,
+        };
+        if let Some(v) = chosen {
+            out.push(v.clone());
+        }
     }
     out
+}
+
+/// Keys for entries identified by `id`, made unique by occurrence (two custom fields may share
+/// a label; both are kept).
+fn occurrence_keys<T, K: Eq + std::hash::Hash + Clone>(list: &[T], id: impl Fn(&T) -> K) -> Vec<(K, usize)> {
+    let mut count: std::collections::HashMap<K, usize> = std::collections::HashMap::new();
+    list.iter()
+        .map(|x| {
+            let k = id(x);
+            let n = count.entry(k.clone()).or_default();
+            *n += 1;
+            (k, *n)
+        })
+        .collect()
 }
 
 /// A write that flushing a queued edit requires (see `SyncEngine::plan_flush`).
@@ -225,6 +263,12 @@ impl SyncEngine {
                 PendingOp::Upsert { local, .. } => vec![Push::Upsert { item: *local }],
                 PendingOp::Delete { item_id, deleted_at } => vec![Push::Delete { item_id, deleted_at }],
             };
+        }
+        if let (None, PendingOp::Delete { item_id, deleted_at }) = (base_revision, &pending) {
+            // Queued before revisions were recorded: delete as-is unless the item changed after the delete.
+            if state.items.get(item_id.as_str()).is_some_and(|it| it.updated_at.as_str() <= deleted_at.as_str()) && !server_tomb {
+                return vec![Push::Delete { item_id: item_id.clone(), deleted_at: deleted_at.clone() }];
+            }
         }
         let server_entry = match state.items.get(item_id).filter(|_| !server_tomb) {
             Some(item) => DecryptedEntry::Item(Box::new(item.clone())),
@@ -609,10 +653,10 @@ impl SyncEngine {
         // Collections keyed by identity: union of both sides, minus whatever either side removed
         // from `base` (so a URI rule, passkey, attachment or custom field deleted on one device
         // stays deleted). Without `base`, a plain union.
-        merged.attachments = merge_keyed(base.map(|b| b.attachments.as_slice()), &first.attachments, &second.attachments, |a| a.id.clone());
-        merged.passkeys = merge_keyed(base.map(|b| b.passkeys.as_slice()), &first.passkeys, &second.passkeys, |p| p.credential_id.clone());
-        merged.uris = merge_keyed(base.map(|b| b.uris.as_slice()), &first.uris, &second.uris, |r| (r.uri.clone(), r.match_mode as u8));
-        merged.custom_fields = merge_keyed(base.map(|b| b.custom_fields.as_slice()), &first.custom_fields, &second.custom_fields, |f| f.label.clone());
+        merged.attachments = merge_keyed(base.map(|b| b.attachments.as_slice()), &first.attachments, &second.attachments, |l| occurrence_keys(l, |a| a.id.clone()));
+        merged.passkeys = merge_keyed(base.map(|b| b.passkeys.as_slice()), &first.passkeys, &second.passkeys, |l| occurrence_keys(l, |p| p.credential_id.clone()));
+        merged.uris = merge_keyed(base.map(|b| b.uris.as_slice()), &first.uris, &second.uris, |l| occurrence_keys(l, |r| (r.uri.clone(), r.match_mode as u8)));
+        merged.custom_fields = merge_keyed(base.map(|b| b.custom_fields.as_slice()), &first.custom_fields, &second.custom_fields, |l| occurrence_keys(l, |f| f.label.clone()));
 
         merged
     }

@@ -131,8 +131,47 @@ pub fn enqueue(conn: &Connection, keys: &UnlockedKeys, item_id: &str, op: &Queue
     Ok(())
 }
 
-pub fn delete(conn: &Connection, item_id: &str) {
+/// Removes one queued op (by `op_id`), so an op queued for the same item while this one was
+/// being pushed survives.
+pub fn delete_op(conn: &Connection, row: &PendingRow) {
+    let _ = conn.execute("DELETE FROM pending_ops WHERE item_id = ?1 AND op_id = ?2", params![row.item_id, row.op_id]);
+}
+
+/// After an earlier op for `item_id` landed, moves the base of the op still queued for it to the
+/// state that now is on the server (`base_revision`, `base`), so this device's own write is not
+/// later mistaken for another device's change.
+pub fn rebase(conn: &Connection, keys: &UnlockedKeys, item_id: &str, base_revision: u64, base: Option<VaultItem>) -> Result<(), String> {
+    let row = conn
+        .query_row(
+            "SELECT op_id, nonce_b64, ciphertext_b64 FROM pending_ops WHERE item_id = ?1",
+            params![item_id],
+            |r| {
+                Ok(PendingRow {
+                    item_id: item_id.to_string(),
+                    op_id: r.get(0)?,
+                    nonce_b64: r.get(1)?,
+                    ciphertext_b64: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(op) = row.and_then(|row| decrypt_op(keys, &row)) else { return Ok(()) };
+    let rebased = match op {
+        QueuedOp::Upsert { item, .. } => QueuedOp::Upsert { base_revision, base, item },
+        QueuedOp::Delete { item_id, deleted_at, .. } => QueuedOp::Delete { base_revision, item_id, deleted_at },
+    };
+    delete_all(conn, item_id);
+    enqueue(conn, keys, item_id, &rebased)
+}
+
+fn delete_all(conn: &Connection, item_id: &str) {
     let _ = conn.execute("DELETE FROM pending_ops WHERE item_id = ?1", params![item_id]);
+}
+
+/// Whether an edit to `item_id` is still queued.
+pub fn has(conn: &Connection, item_id: &str) -> bool {
+    conn.query_row("SELECT 1 FROM pending_ops WHERE item_id = ?1", params![item_id], |_| Ok(())).is_ok()
 }
 
 /// Plans the server PUT(s) required to flush `op` against `vault_state`: the shared

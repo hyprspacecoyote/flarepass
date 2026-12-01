@@ -160,15 +160,22 @@ export class VaultSession {
     return this.op<{ changes: Changes; latest_sync_seq: number }>({ op: "session_apply_pull", pull });
   }
 
-  encryptItem(item: VaultItem, updatedAt: string) {
-    return this.op<{ encrypted: EncryptedItem; expected_revision: number }>({ op: "session_encrypt_item", item, updated_at: updatedAt });
+  /** Encrypts `item` for a PUT at `expectedRevision` (default: the session's current revision). */
+  encryptItem(item: VaultItem, updatedAt: string, expectedRevision?: number) {
+    return this.op<{ encrypted: EncryptedItem; expected_revision: number }>({
+      op: "session_encrypt_item",
+      item,
+      updated_at: updatedAt,
+      expected_revision: expectedRevision,
+    });
   }
 
-  encryptTombstone(itemId: string, deletedAt: string) {
+  encryptTombstone(itemId: string, deletedAt: string, expectedRevision?: number) {
     return this.op<{ encrypted: EncryptedItem; expected_revision: number }>({
       op: "session_encrypt_tombstone",
       item_id: itemId,
       deleted_at: deletedAt,
+      expected_revision: expectedRevision,
     });
   }
 

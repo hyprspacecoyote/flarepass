@@ -121,8 +121,18 @@ enum Request {
     SessionClose {},
     SessionLoad { entries: Vec<EncryptedItem>, last_sync_seq: u64 },
     SessionApplyPull { pull: SyncPullResponse },
-    SessionEncryptItem { item: VaultItem, updated_at: String },
-    SessionEncryptTombstone { item_id: String, deleted_at: String },
+    SessionEncryptItem {
+        item: VaultItem,
+        updated_at: String,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    SessionEncryptTombstone {
+        item_id: String,
+        deleted_at: String,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
     SessionCommit { encrypted: EncryptedItem, item: Option<VaultItem> },
     SessionStage { item_id: String, item: Option<VaultItem> },
     SessionUnstage { item_id: String },
@@ -249,13 +259,15 @@ fn handle(req: Request, session: Option<u64>) -> R {
             let changes = s.apply_pull(&pull).map_err(err)?;
             Ok(json!({ "changes": changes, "latest_sync_seq": s.last_sync_seq() }))
         }),
-        Request::SessionEncryptItem { item, updated_at } => with_session(session, |s| {
-            let expected = s.revision(&item.id);
+        Request::SessionEncryptItem { item, updated_at, expected_revision } => with_session(session, |s| {
+            // A planned push states the revision it was planned at; the server refuses it (409)
+            // if the item has moved since.
+            let expected = expected_revision.unwrap_or_else(|| s.revision(&item.id));
             let enc = s.keys().encrypt_item(&item, expected + 1, updated_at).map_err(err)?;
             Ok(json!({ "encrypted": enc, "expected_revision": expected }))
         }),
-        Request::SessionEncryptTombstone { item_id, deleted_at } => with_session(session, |s| {
-            let expected = s.revision(&item_id);
+        Request::SessionEncryptTombstone { item_id, deleted_at, expected_revision } => with_session(session, |s| {
+            let expected = expected_revision.unwrap_or_else(|| s.revision(&item_id));
             let enc = s.keys().encrypt_tombstone(&item_id, expected + 1, deleted_at).map_err(err)?;
             Ok(json!({ "encrypted": enc, "expected_revision": expected }))
         }),

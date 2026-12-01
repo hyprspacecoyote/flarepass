@@ -459,6 +459,8 @@ export class ExtensionVaultStore {
     await this.overlayPendingOps();
     if (loginRes.sync) {
       await this.applyPull(loginRes.sync);
+      // Push what was queued while locked now, before the user can edit on top of it.
+      await this.flushPendingOps().catch(() => 0);
     } else {
       await this.sync();
     }
@@ -491,6 +493,10 @@ export class ExtensionVaultStore {
     const pull = await api.syncPull(this.cache.lastSyncSeq);
     const res = await this.applyPull(pull);
     return { ...res, flushed };
+  }
+
+  private async isQueued(itemId: string): Promise<boolean> {
+    return (await this.loadEncryptedPendingOps()).some((op) => op.itemId === itemId);
   }
 
   async getPendingCount(): Promise<number> {
@@ -537,6 +543,26 @@ export class ExtensionVaultStore {
     this.mirror(this.session.stage(itemId, payload.kind === "upsert" ? payload.item : null));
   }
 
+  /** Moves the base of entries still queued for `ids` to the server state their predecessor just wrote. */
+  private async rebaseQueued(ids: Set<string>): Promise<void> {
+    if (ids.size === 0 || !this.vault) return;
+    await this.withPendingOpsLock(async () => {
+      const queued = await this.loadEncryptedPendingOps();
+      const rebased = queued.map((encOp) => {
+        if (!ids.has(encOp.itemId)) return encOp;
+        try {
+          const op = this.openPendingOp(encOp);
+          op.baseRevision = this.session.revision(encOp.itemId).revision;
+          if (op.kind === "upsert") op.base = this.session.serverItem(encOp.itemId);
+          return { itemId: encOp.itemId, ...this.session.sealPending(encOp.itemId, JSON.stringify(op)) };
+        } catch {
+          return encOp;
+        }
+      });
+      await chrome.storage.local.set({ [PENDING_OPS_KEY]: rebased });
+    });
+  }
+
   private openPendingOp(encOp: EncryptedPendingOp): PendingOpPayload {
     return JSON.parse(this.session.openPending(encOp.itemId, encOp.nonce_b64, encOp.ciphertext_b64)) as PendingOpPayload;
   }
@@ -558,6 +584,7 @@ export class ExtensionVaultStore {
 
     const api = new WorkerApiClient(this.cache.serverOrigin, this.token);
     const doneKeys = new Set<string>();
+    const committedIds = new Set<string>();
     let flushed = 0;
     let revoked = false;
 
@@ -576,6 +603,7 @@ export class ExtensionVaultStore {
       try {
         await this.pushOpWithConflictRetry(api, payload);
         doneKeys.add(key);
+        committedIds.add(encOp.itemId);
         flushed++;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -599,7 +627,8 @@ export class ExtensionVaultStore {
           await chrome.storage.local.set({ [PENDING_OPS_KEY]: remaining });
         }
       });
-      // Edits queued while this flush ran are still pending: keep showing them.
+      // Edits queued while this flush ran build on what just landed, and stay visible.
+      await this.rebaseQueued(committedIds);
       await this.overlayPendingOps();
     }
     if (revoked) {
@@ -609,10 +638,11 @@ export class ExtensionVaultStore {
   }
 
   /** PUTs an envelope at the session's next revision and commits it once the server accepts it. */
-  private async putAndCommit(api: WorkerApiClient, item: VaultItem | null, itemId: string, nowIso: string): Promise<void> {
+  /** PUTs at `expectedRevision` (default: the current revision) and commits once the server accepts. */
+  private async putAndCommit(api: WorkerApiClient, item: VaultItem | null, itemId: string, nowIso: string, expectedRevision?: number): Promise<void> {
     const { encrypted: enc, expected_revision } = item
-      ? this.session.encryptItem(item, nowIso)
-      : this.session.encryptTombstone(itemId, nowIso);
+      ? this.session.encryptItem(item, nowIso, expectedRevision)
+      : this.session.encryptTombstone(itemId, nowIso, expectedRevision);
     await api.putItem(itemId, {
       expected_revision,
       item_revision: enc.revision,
@@ -627,9 +657,10 @@ export class ExtensionVaultStore {
     await this.persistEncryptedItems([enc]);
   }
 
+  /** Pushes a planned write at the revision it was planned against: if the server moved since, it answers 409. */
   private async pushOp(api: WorkerApiClient, op: PendingOpPayload, nowIso: string): Promise<void> {
-    if (op.kind === "upsert") await this.putAndCommit(api, { ...op.item, updated_at: nowIso }, op.item.id, nowIso);
-    else await this.putAndCommit(api, null, op.itemId, op.deletedAt);
+    if (op.kind === "upsert") await this.putAndCommit(api, { ...op.item, updated_at: nowIso }, op.item.id, nowIso, op.baseRevision);
+    else await this.putAndCommit(api, null, op.itemId, op.deletedAt, op.baseRevision);
   }
 
   /** The writes the core plans for `op` against the current server state (`SyncEngine::plan_flush`). */
@@ -698,6 +729,13 @@ export class ExtensionVaultStore {
     // The core records the previous password in password_history when it changed.
     item = this.session.prepareSave(item, nowIso);
     item.updated_at = nowIso;
+    if (await this.isQueued(item.id)) {
+      // An earlier edit of this item is still queued: this one joins it (keeping its base) and goes
+      // out through plan_flush, so it never overwrites another device's change pulled meanwhile.
+      await this.enqueuePendingOp({ kind: "upsert", item, base: this.session.serverItem(item.id), baseRevision: this.session.revision(item.id).revision });
+      await this.flushPendingOps().catch(() => 0);
+      return { queued: await this.isQueued(item.id) };
+    }
     const api = new WorkerApiClient(this.cache.serverOrigin, this.token);
     try {
       await this.putAndCommit(api, item, item.id, nowIso);
@@ -946,6 +984,11 @@ export class ExtensionVaultStore {
       throw new Error("Vault is locked");
     }
     const nowIso = new Date().toISOString();
+    if (await this.isQueued(itemId)) {
+      await this.enqueuePendingOp({ kind: "delete", itemId, deletedAt: nowIso, baseRevision: this.session.revision(itemId).revision });
+      await this.flushPendingOps().catch(() => 0);
+      return;
+    }
     const api = new WorkerApiClient(this.cache.serverOrigin, this.token);
     try {
       await this.putAndCommit(api, null, itemId, nowIso);

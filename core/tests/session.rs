@@ -215,3 +215,23 @@ fn removals_survive_a_merge_and_unmoved_servers_take_the_edit_as_is() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn merge_keeps_a_changed_field_from_the_older_side_and_duplicate_labels() {
+    use flarepass_core::model::CustomField;
+    use flarepass_core::sync::SyncEngine;
+    let f = |l: &str, v: &str| CustomField { label: l.into(), value: v.into(), hidden: true };
+    let mut base = item(&id(1), "github.com");
+    base.custom_fields = vec![f("Recovery", "OLD"), f("Q", "a1"), f("Q", "a2")];
+    // The server (older) changed one secret; the newer local edit only renamed the item.
+    let mut server = base.clone();
+    server.custom_fields[0] = f("Recovery", "NEW-SERVER-SECRET");
+    server.updated_at = "2026-12-01T00:00:00Z".into();
+    let mut local = base.clone();
+    local.title = "Renamed".into();
+    local.updated_at = "2026-12-31T00:00:00Z".into();
+    let merged = SyncEngine::merge_conflicting_items(Some(&base), &local, &server);
+    assert_eq!(merged.title, "Renamed");
+    let fields: Vec<(&str, &str)> = merged.custom_fields.iter().map(|c| (c.label.as_str(), c.value.as_str())).collect();
+    assert_eq!(fields, [("Recovery", "NEW-SERVER-SECRET"), ("Q", "a1"), ("Q", "a2")]);
+}
