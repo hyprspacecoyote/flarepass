@@ -386,8 +386,17 @@ async fn blocking<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
+/// Connection failures read as a plain sentence instead of reqwest's "error sending request for url (…)".
+fn net_err(e: reqwest::Error) -> String {
+    if e.is_connect() || e.is_timeout() {
+        "Can't reach the server. Check your connection.".into()
+    } else {
+        e.to_string()
+    }
+}
+
 fn send_json<T: DeserializeOwned>(req: RequestBuilder, label: &str) -> Result<T, String> {
-    let res = req.send().map_err(|e| e.to_string())?;
+    let res = req.send().map_err(net_err)?;
     if !res.status().is_success() {
         return Err(format!("{label} failed: {}", res.status()));
     }
@@ -395,7 +404,7 @@ fn send_json<T: DeserializeOwned>(req: RequestBuilder, label: &str) -> Result<T,
 }
 
 fn send_ok(req: RequestBuilder, label: &str) -> Result<(), String> {
-    let res = req.send().map_err(|e| e.to_string())?;
+    let res = req.send().map_err(net_err)?;
     if !res.status().is_success() {
         return Err(format!("{label} failed: {}", res.status()));
     }
@@ -504,7 +513,7 @@ async fn push_item_mutation(
             .bearer_auth(token.as_str())
             .json(&req_clone)
             .send()
-            .map_err(|e| (true, e.to_string()))?;
+            .map_err(|e| (true, net_err(e)))?;
         let status = res.status();
         if !status.is_success() {
             let transient = status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429;

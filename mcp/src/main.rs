@@ -168,14 +168,14 @@ fn main() -> Result<()> {
             }
             let setup_token = match setup_token {
                 Some(t) => Some(t),
-                None if meta.setup_token_required => Some(rpassword::prompt_password("Setup token: ")?),
+                None if meta.setup_token_required => Some(ask("Setup token: ", "--setup-token or FLAREPASS_SETUP_TOKEN")?),
                 None => None,
             };
             let password = match password {
                 Some(p) => p,
                 None => {
-                    let p = rpassword::prompt_password("New master password: ")?;
-                    if rpassword::prompt_password("Confirm master password: ")? != p {
+                    let p = ask("New master password: ", PW_HINT)?;
+                    if ask("Confirm master password: ", PW_HINT)? != p {
                         return Err(anyhow!("Passwords don't match"));
                     }
                     p
@@ -207,7 +207,7 @@ fn main() -> Result<()> {
         } => {
             let password = match password {
                 Some(p) => p,
-                None => rpassword::prompt_password("Master password: ")?,
+                None => ask("Master password: ", PW_HINT)?,
             };
             let server_origin = normalize_server_origin(&server)?;
             let client = WorkerClient::new(&server_origin, None);
@@ -754,4 +754,12 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+const PW_HINT: &str = "--password or FLAREPASS_MASTER_PASSWORD";
+
+/// Prompts on the terminal; without one (scripts, agents) says which flag or env var to use instead.
+fn ask(prompt: &str, alternative: &str) -> Result<String> {
+    rpassword::prompt_password(prompt)
+        .map_err(|_| anyhow!("No terminal to ask for the {}. Pass {alternative} instead.", prompt.trim_end_matches(": ").to_lowercase()))
 }

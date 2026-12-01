@@ -387,10 +387,17 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
+
+/** fetch() rejects with a TypeError ("Failed to fetch" / "NetworkError when attempting…") when the server is unreachable. */
+function errorText(err: unknown): string {
+  if (err instanceof TypeError && /fetch|network/i.test(err.message)) return "Can't reach the server. Check your connection.";
+  return err instanceof Error ? err.message : String(err);
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   handleMessage(msg, sender)
     .then(sendResponse)
-    .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    .catch((err) => sendResponse({ ok: false, error: errorText(err) }));
   return true;
 });
 

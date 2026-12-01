@@ -26,11 +26,19 @@ impl WorkerClient {
         }
     }
 
+    fn net_err(&self, e: reqwest::Error) -> anyhow::Error {
+        if e.is_connect() || e.is_timeout() {
+            anyhow!("Can't reach {}. Check your connection and the server address.", self.base_url)
+        } else {
+            e.into()
+        }
+    }
+
     pub fn get_meta(&self) -> Result<VaultMetaPublic> {
         let res = self
             .http
             .get(format!("{}/api/meta", self.base_url))
-            .send()?;
+            .send().map_err(|e| self.net_err(e))?;
         if !res.status().is_success() {
             return Err(anyhow!("GET /api/meta failed: {} {}", res.status(), res.text().unwrap_or_default()));
         }
@@ -42,7 +50,7 @@ impl WorkerClient {
             .http
             .post(format!("{}/api/init", self.base_url))
             .json(req)
-            .send()?;
+            .send().map_err(|e| self.net_err(e))?;
         if !res.status().is_success() {
             return Err(anyhow!("POST /api/init failed: {} {}", res.status(), res.text().unwrap_or_default()));
         }
@@ -54,7 +62,7 @@ impl WorkerClient {
             .http
             .post(format!("{}/api/login", self.base_url))
             .json(req)
-            .send()?;
+            .send().map_err(|e| self.net_err(e))?;
         if !res.status().is_success() {
             return Err(anyhow!("POST /api/login failed: {} {}", res.status(), res.text().unwrap_or_default()));
         }
@@ -67,7 +75,7 @@ impl WorkerClient {
             .http
             .get(format!("{}/api/sync?since={since}", self.base_url))
             .bearer_auth(token)
-            .send()?;
+            .send().map_err(|e| self.net_err(e))?;
         if !res.status().is_success() {
             return Err(anyhow!("GET /api/sync failed: {} {}", res.status(), res.text().unwrap_or_default()));
         }
@@ -82,7 +90,7 @@ impl WorkerClient {
             .put(format!("{}/api/items/{id}", self.base_url))
             .bearer_auth(token)
             .json(req)
-            .send()?;
+            .send().map_err(|e| self.net_err(e))?;
         if !res.status().is_success() {
             return Err(anyhow!("PUT /api/items/{id} failed: {} {}", res.status(), res.text().unwrap_or_default()));
         }
@@ -95,7 +103,7 @@ impl WorkerClient {
             .http
             .get(format!("{}/api/backup", self.base_url))
             .bearer_auth(token)
-            .send()?;
+            .send().map_err(|e| self.net_err(e))?;
         if !res.status().is_success() {
             return Err(anyhow!("GET /api/backup failed: {} {}", res.status(), res.text().unwrap_or_default()));
         }
