@@ -59,8 +59,11 @@ summary computed its host and ports through WebAssembly, and the popup still rec
 
 ## Invariants kept
 
-- Argon2id parameters are untouched for existing vaults, still at least 64 MiB / 3 passes.
-  New vaults now get the Rust default of 4 lanes (the old extension used 1).
+- Argon2id parameters are stored per vault and never lowered: at least 64 MiB / 3 passes for
+  every vault. The task's 4-lane floor holds for every vault created from now on, which gets
+  the Rust default of 4 lanes. Existing vaults made by the old extension keep their 1 lane until
+  the master password is next changed (rotation derives with the new default). The bench vault
+  uses 1 lane to match the baseline; (b) excludes the KDF either way.
 - The master password is never cached. The vault key lives in the Rust session; as before,
   the extension also keeps it in `chrome.storage.session` (memory only), and on disk only
   when the user chooses "Never lock".

@@ -9,7 +9,9 @@ call, `bridge::call(json)`, and `core/src/bridge.rs` lists every operation. Type
 What lives in the core: Argon2id and HKDF, AES-GCM envelopes, wrapped vault keys, PIN blobs,
 the offline-queue envelope, the item model, the unlocked vault (`session.rs`: server state,
 queued edits, site index), sync-pull validation, password history (`VaultItem::set_password`) and the
-409 conflict policy (`SyncEngine::resolve_conflict`; desktop and the extension use the same one),
+offline-queue flush plan (`SyncEngine::plan_flush`: push the edit if the server has not moved
+since it was queued, otherwise `resolve_conflict`'s three-way merge or conflict copy; desktop's
+`plan_pushes` and the extension's session both call it),
 host normalisation and the Public Suffix List, login matching, never-fill, WebAuthn RP IDs,
 search, vault health, HIBP hashing, TOTP, the generator, and the Bitwarden, 1Password, CSV and
 Ente importers.

@@ -136,8 +136,8 @@ fn saving_a_new_password_records_the_old_one_once() {
     // 409 on an item the server deleted: a conflict copy under a deterministic new id.
     let tomb = keys().encrypt_tombstone(&a.id, 9, "t9").unwrap();
     s.commit(&tomb, None).unwrap();
-    let pushes = s.rebase_after_conflict(&a.id, Some(a.clone()), None, "t10");
-    let again = s.rebase_after_conflict(&a.id, Some(a.clone()), None, "t10");
+    let pushes = s.plan_flush(&a.id, Some(a.clone()), None, Some(1), "t10", "t10");
+    let again = s.plan_flush(&a.id, Some(a.clone()), None, Some(1), "t10", "t10");
     match (&pushes[..], &again[..]) {
         ([Push::Upsert { item: copy }], [Push::Upsert { item: same }]) => {
             assert_ne!(copy.id, a.id);
@@ -146,7 +146,7 @@ fn saving_a_new_password_records_the_old_one_once() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(s.rebase_after_conflict(&a.id, None, None, "t10").is_empty(), "both deleted: nothing to push");
+    assert!(s.plan_flush(&a.id, None, None, Some(1), "t10", "t10").is_empty(), "both deleted: nothing to push");
 }
 
 #[test]
@@ -166,10 +166,51 @@ fn concurrent_edits_merge_instead_of_dropping_the_other_device() {
     let mut mine = base.clone();
     mine.password = Some("p2".into());
     mine.updated_at = "2026-12-01T12:00:00Z".into();
-    match &s.rebase_after_conflict(&base.id, Some(mine), Some(base.clone()), "t3")[..] {
+    // Queued at revision 1; the server is at 2 by flush time, so the plan merges.
+    match &s.plan_flush(&base.id, Some(mine), Some(base.clone()), Some(1), "t3", "t3")[..] {
         [Push::Upsert { item }] => {
             assert_eq!(item.title, "Renamed on phone", "the other device's rename survives");
             assert_eq!(item.password.as_deref(), Some("p2"), "this device's password change survives");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn removals_survive_a_merge_and_unmoved_servers_take_the_edit_as_is() {
+    use flarepass_core::model::{PasskeyPrivateKey, PasskeyRecord};
+    use flarepass_core::session::Push;
+    let pk = |id: &str| PasskeyRecord {
+        credential_id: id.into(),
+        rp_id: "github.com".into(),
+        rp_name: None,
+        user_handle: "u".into(),
+        user_name: "n".into(),
+        user_display_name: None,
+        private_key: PasskeyPrivateKey::Jwk("{}".into()),
+        sign_count: 0,
+        created_at: "t".into(),
+    };
+    let mut s = VaultSession::new(KEY);
+    let mut base = item(&id(1), "github.com");
+    base.passkeys = vec![pk("keep"), pk("compromised")];
+    base.uris = vec![UriRule { uri: "https://github.com".into(), match_mode: UriMatchMode::BaseDomain }];
+    s.apply_pull(&SyncPullResponse { latest_sync_seq: 1, items: vec![keys().encrypt_item(&base, 1, "t1").unwrap()] }).unwrap();
+
+    // Server unmoved: the edit goes out as it is.
+    let mut mine = base.clone();
+    mine.passkeys = vec![pk("keep")];
+    assert!(matches!(&s.plan_flush(&base.id, Some(mine.clone()), Some(base.clone()), Some(1), "t", "t")[..], [Push::Upsert { item }] if item == &mine));
+
+    // Server renamed it meanwhile: merged, and the removed passkey stays removed.
+    let mut theirs = base.clone();
+    theirs.title = "Renamed".into();
+    theirs.updated_at = "2026-12-31T00:00:00Z".into();
+    s.apply_pull(&SyncPullResponse { latest_sync_seq: 2, items: vec![keys().encrypt_item(&theirs, 2, "t2").unwrap()] }).unwrap();
+    match &s.plan_flush(&base.id, Some(mine), Some(base.clone()), Some(1), "t", "t")[..] {
+        [Push::Upsert { item }] => {
+            assert_eq!(item.title, "Renamed");
+            assert_eq!(item.passkeys.iter().map(|p| p.credential_id.as_str()).collect::<Vec<_>>(), ["keep"]);
         }
         other => panic!("{other:?}"),
     }

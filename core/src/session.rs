@@ -11,7 +11,7 @@ use crate::crypto::{DecryptedEntry, EncryptedItem, UnlockedKeys};
 use crate::error::{Result, VaultError};
 use crate::model::domain::{match_items_for_url_with_rules, site_group_key};
 use crate::model::{PasskeyRecord, UriMatchMode, VaultItem, search_items_with_trashed};
-use crate::sync::{ConflictResolution, LocalVaultState, PendingOp, SyncEngine, SyncPullResponse};
+use crate::sync::{LocalVaultState, PendingOp, SyncEngine, SyncPullResponse};
 
 const PENDING_AAD_PREFIX: &str = "vw-v1:pending-op:";
 
@@ -291,15 +291,7 @@ impl VaultSession {
     }
 }
 
-/// A write to push after a 409 was resolved (see `VaultSession::rebase_after_conflict`).
-#[derive(Debug, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Push {
-    /// Save this item (the merged edit, or a conflict copy under a new id).
-    Upsert { item: VaultItem },
-    /// Delete this id.
-    Delete { item_id: String, deleted_at: String },
-}
+pub use crate::sync::Push;
 
 impl VaultSession {
     /// Before saving `item`: the stored password history is kept and, when the password changed,
@@ -313,35 +305,22 @@ impl VaultSession {
         item
     }
 
-    /// After a 409 on a queued edit (and a pull of the latest server state), what to push now.
-    /// This is `SyncEngine::resolve_conflict`, the conflict contract every client follows:
-    /// both sides deleted -> nothing; edited an item the server deleted -> a conflict copy
-    /// (deterministic id); both edited -> three-way merge against `base` (the server copy when
-    /// the edit was queued); deleted an item the server edited -> a conflict copy of the server's
-    /// edit, then the delete.
-    pub fn rebase_after_conflict(
+    /// What to push for a queued edit made when the server was at `base_revision`
+    /// (`SyncEngine::plan_flush`, the same plan desktop uses): the edit itself if the server has
+    /// not moved, otherwise the shared conflict policy against the current server state.
+    pub fn plan_flush(
         &self,
         item_id: &str,
         local: Option<VaultItem>,
         base: Option<VaultItem>,
+        base_revision: Option<u64>,
         deleted_at: &str,
+        now_iso: &str,
     ) -> Vec<Push> {
         let pending = match local {
             Some(local) => PendingOp::Upsert { base: base.map(Box::new), local: Box::new(local) },
             None => PendingOp::Delete { item_id: item_id.to_string(), deleted_at: deleted_at.to_string() },
         };
-        let server_entry = match self.server_item(item_id).filter(|_| !self.is_tombstoned(item_id)) {
-            Some(item) => DecryptedEntry::Item(Box::new(item.clone())),
-            None => DecryptedEntry::Tombstone(crate::crypto::Tombstone { id: item_id.to_string(), deleted_at: deleted_at.to_string() }),
-        };
-        match SyncEngine::resolve_conflict(pending, self.revision(item_id), &server_entry) {
-            ConflictResolution::AcceptTombstone { .. } => Vec::new(),
-            ConflictResolution::AcceptTombstoneAndFork { conflict_copy, .. } => vec![Push::Upsert { item: *conflict_copy }],
-            ConflictResolution::MergeAndRetry { merged_item, .. } => vec![Push::Upsert { item: *merged_item }],
-            ConflictResolution::RebaseDeleteWithConflictCopy { tombstone_id, deleted_at, conflict_copy, .. } => vec![
-                Push::Upsert { item: *conflict_copy },
-                Push::Delete { item_id: tombstone_id, deleted_at },
-            ],
-        }
+        SyncEngine::plan_flush(&self.server, item_id, pending, base_revision, now_iso)
     }
 }

@@ -1,5 +1,6 @@
-// The offline queue against a Worker that answers 409, driving the real ExtensionVaultStore.
-// (Adapted from review round 2.)
+// The offline queue against a mock Worker (409 on stale revisions, optional 503 on PUT), driving
+// the real ExtensionVaultStore. Covers conflicts found at push time and conflicts already pulled
+// before the flush (the common case: unlock pulls, then flushes). From review rounds 2 and 3.
 import { describe, expect, it } from "vitest";
 import { bytesToBase64, callCore, randomBytes } from "./core.js";
 import type { EncryptedItem, VaultItem } from "./types.js";
@@ -19,7 +20,7 @@ function setup() {
     remove: async (k: string | string[]) => { for (const x of Array.isArray(k) ? k : [k]) delete s[x]; },
   });
   (globalThis as unknown as { chrome: unknown }).chrome = { storage: { local: area(local), session: area(session) } };
-  const server = { seq: 0, rows: new Map<string, { enc: EncryptedItem; seq: number }>(), offline: false, puts: [] as string[] };
+  const server = { seq: 0, rows: new Map<string, { enc: EncryptedItem; seq: number }>(), offline: false, putFails: false, puts: [] as string[] };
   (globalThis as unknown as { fetch: unknown }).fetch = async (url: string, init: { method?: string; body: string }) => {
     if (server.offline) throw new TypeError("Failed to fetch");
     const u = new URL(url);
@@ -28,6 +29,7 @@ function setup() {
       const since = Number(u.searchParams.get("since"));
       return json(200, { latest_sync_seq: server.seq, items: [...server.rows.values()].filter((r) => r.seq > since).map((r) => r.enc) });
     }
+    if (u.pathname.startsWith("/api/items/") && init?.method === "PUT" && server.putFails) return json(503, { error: "unavailable" });
     if (u.pathname.startsWith("/api/items/") && init?.method === "PUT") {
       const id = decodeURIComponent(u.pathname.slice(11));
       const b = JSON.parse(init.body);
@@ -65,7 +67,7 @@ describe("offline queue on 409 (core conflict policy)", () => {
     expect(store.getItemById(id)?.password_history?.map((h) => h.password)).toEqual(["p1"]);
     env.server.offline = false;
     env.server.seq++; env.server.rows.set(id, { enc: tomb(key, id, 2, "t2"), seq: env.server.seq });
-    const r = await store.sync();
+    await store.sync();
     const items = store.getItems();
     expect(store.getItemById(id)).toBeUndefined();
     expect(items).toHaveLength(1);
@@ -135,5 +137,69 @@ describe("offline queue on 409 (core conflict policy)", () => {
     await store.sync();
     expect(await store.getPendingCount()).toBe(0);
     expect(dec(key, env.server.rows.get(id)!.enc)).toBeTruthy();
+  });
+
+  it("a queued edit flushed after the other device's change was already pulled still merges", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "77777777-7777-4777-8777-777777777777";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.putFails = true;
+    await store.saveItem({ ...store.getItemById(id)!, notes: "edit 1" });
+    env.server.seq++; env.server.rows.set(id, { enc: enc(key, { ...base(id, "phone-pw"), title: "Renamed on phone", updated_at: "2026-12-31T00:00:00Z" }, 2, "t2"), seq: env.server.seq });
+    await store.sync(); // the PUT fails, the pull of the phone's edit succeeds
+    env.server.putFails = false;
+    await store.sync();
+    const got = store.getItemById(id)!;
+    expect(got.title).toBe("Renamed on phone");
+    expect(got.password).toBe("phone-pw");
+    expect(got.notes).toBe("edit 1");
+  });
+
+  it("a second offline edit after such a pull keeps the first edit's base", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "66666666-6666-4666-8666-666666666666";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.putFails = true;
+    expect(await store.saveItem({ ...store.getItemById(id)!, notes: "edit 1" })).toEqual({ queued: true });
+    env.server.seq++; env.server.rows.set(id, { enc: enc(key, { ...base(id, "phone-pw"), title: "Renamed on phone", updated_at: "2026-12-31T00:00:00Z" }, 2, "t2"), seq: env.server.seq });
+    await store.sync();
+    expect(await store.saveItem({ ...store.getItemById(id)!, notes: "edit 2" })).toEqual({ queued: true });
+    env.server.putFails = false;
+    await store.sync();
+    const got = store.getItemById(id)!;
+    expect(got.notes).toBe("edit 2");
+    expect(got.title).toBe("Renamed on phone");
+    expect(got.password).toBe("phone-pw");
+  });
+
+  it("a queued delete flushed after the other device's edit was pulled keeps that edit as a conflict copy", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "88888888-8888-4888-8888-888888888888";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.putFails = true;
+    await store.deleteItem(id);
+    env.server.seq++; env.server.rows.set(id, { enc: enc(key, { ...base(id, "phone-pw"), title: "Edited on phone" }, 2, "t2"), seq: env.server.seq });
+    await store.sync();
+    env.server.putFails = false;
+    await store.sync();
+    expect(store.getItems().map((i) => i.title)).toEqual(["Edited on phone (Conflict Copy)"]);
+    expect(env.server.rows.get(id)!.enc.deleted).toBe(true);
+    expect(await store.getPendingCount()).toBe(0);
+  });
+
+  it("removing a URI rule offline stays removed when the other device renamed the item", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "99999999-9999-4999-8999-999999999999";
+    const withUris = { ...base(id, "p1"), uris: [{ uri: "https://github.com", match_mode: "base_domain" as const }, { uri: "https://evil-old.example", match_mode: "base_domain" as const }] };
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, withUris, 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(id)!, uris: [{ uri: "https://github.com", match_mode: "base_domain" }] });
+    env.server.offline = false;
+    env.server.seq++; env.server.rows.set(id, { enc: enc(key, { ...withUris, title: "Renamed on phone", updated_at: "2026-12-31T00:00:00Z" }, 2, "t2"), seq: env.server.seq });
+    await store.sync();
+    const got = store.getItemById(id)!;
+    expect(got.title).toBe("Renamed on phone");
+    expect(got.uris?.map((u) => u.uri)).toEqual(["https://github.com"]);
+    expect(store.matchForUrl("https://evil-old.example/login")).toEqual([]);
   });
 });

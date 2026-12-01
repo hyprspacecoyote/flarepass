@@ -892,7 +892,7 @@ async fn unlock_with_biometrics(state: State<'_, AppState>) -> Result<usize, Str
 #[tauri::command]
 async fn setup_pin(state: State<'_, AppState>, pin: String) -> Result<(), String> {
     let (payload_bytes, require_restart) = state.0.with_session(|_, s, sess| {
-        if !s.pin_require_master_on_restart && pin.trim().len() < 6 {
+        if !s.pin_require_master_on_restart && flarepass_core::model::js_trim(&pin).encode_utf16().count() < 6 {
             return Err("Persisted PIN must be at least 6 characters".into());
         }
         let payload = PinSessionPayload {

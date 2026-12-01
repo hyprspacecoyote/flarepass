@@ -149,7 +149,14 @@ enum Request {
     SessionServerItem { item_id: String },
     SessionHealth {},
     SessionPrepareSave { item: VaultItem, now: String },
-    SessionRebase { item_id: String, item: Option<VaultItem>, base: Option<VaultItem>, deleted_at: String },
+    SessionPlanFlush {
+        item_id: String,
+        item: Option<VaultItem>,
+        base: Option<VaultItem>,
+        base_revision: Option<u64>,
+        deleted_at: String,
+        now: String,
+    },
     NormalizeServerOrigin { url: String },
 }
 
@@ -289,8 +296,8 @@ fn handle(req: Request, session: Option<u64>) -> R {
         Request::SessionPrepareSave { item, now } => {
             with_session(session, |s| Ok(json!({ "item": s.prepare_save(item, &now) })))
         }
-        Request::SessionRebase { item_id, item, base, deleted_at } => with_session(session, |s| {
-            Ok(json!({ "pushes": s.rebase_after_conflict(&item_id, item, base, &deleted_at) }))
+        Request::SessionPlanFlush { item_id, item, base, base_revision, deleted_at, now } => with_session(session, |s| {
+            Ok(json!({ "pushes": s.plan_flush(&item_id, item, base, base_revision, &deleted_at, &now) }))
         }),
         Request::SessionHealth {} => with_session(session, |s| {
             let logins: Vec<VaultItem> = s.items().cloned().collect();

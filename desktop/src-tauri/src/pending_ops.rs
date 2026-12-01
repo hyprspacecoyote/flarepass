@@ -4,8 +4,8 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use flarepass_core::{
-    DecryptedEntry, UnlockedKeys, VaultItem,
-    sync::{ConflictResolution, LocalVaultState, PendingOp, PutItemRequest, SyncEngine},
+    UnlockedKeys, VaultItem,
+    sync::{LocalVaultState, PendingOp, Push, PutItemRequest, SyncEngine},
 };
 use zeroize::Zeroizing;
 
@@ -135,16 +135,14 @@ pub fn delete(conn: &Connection, item_id: &str) {
     let _ = conn.execute("DELETE FROM pending_ops WHERE item_id = ?1", params![item_id]);
 }
 
-/// Plans the server PUT(s) required to flush `op` against `vault_state`, using
-/// `SyncEngine::resolve_conflict` whenever the server moved past `base_revision`.
+/// Plans the server PUT(s) required to flush `op` against `vault_state`: the shared
+/// `SyncEngine::plan_flush` (the extension's session uses the same plan), mapped to requests.
 pub fn plan_pushes(
     keys: &UnlockedKeys,
     vault_state: &LocalVaultState,
     item_id: &str,
     op: QueuedOp,
 ) -> Result<Vec<(String, PutItemRequest, Option<VaultItem>)>, String> {
-    let server_rev = vault_state.revisions.get(item_id).copied().unwrap_or(0);
-    let server_tomb = vault_state.tombstoned.contains(item_id);
     let now = Utc::now().to_rfc3339();
     let (base_rev, pending) = match op {
         QueuedOp::Upsert { base_revision, base, item } => (
@@ -156,52 +154,19 @@ pub fn plan_pushes(
             PendingOp::Delete { item_id: id, deleted_at },
         ),
     };
-
-    let prep_put = |mut it: VaultItem, rev: u64| -> Result<(String, PutItemRequest, Option<VaultItem>), String> {
-        it.updated_at = now.clone();
-        let req = SyncEngine::prepare_put(keys, &it, rev, &now).map_err(|e| e.to_string())?;
-        Ok((it.id.clone(), req, Some(it)))
-    };
-
-    if server_rev == base_rev && !server_tomb {
-        return match pending {
-            PendingOp::Upsert { local, .. } => Ok(vec![prep_put(*local, base_rev)?]),
-            PendingOp::Delete { item_id: id, deleted_at } => {
-                let req = SyncEngine::prepare_delete(keys, &id, base_rev, &deleted_at).map_err(|e| e.to_string())?;
-                Ok(vec![(id, req, None)])
+    let rev = |id: &str| vault_state.revisions.get(id).copied().unwrap_or(0);
+    SyncEngine::plan_flush(vault_state, item_id, pending, Some(base_rev), &now)
+        .into_iter()
+        .map(|push| match push {
+            Push::Upsert { mut item } => {
+                item.updated_at = now.clone();
+                let req = SyncEngine::prepare_put(keys, &item, rev(&item.id), &now).map_err(|e| e.to_string())?;
+                Ok((item.id.clone(), req, Some(item)))
             }
-        };
-    }
-
-    let server_entry = vault_state
-        .items
-        .get(item_id)
-        .filter(|_| !server_tomb)
-        .map(|it| DecryptedEntry::Item(Box::new(it.clone())))
-        .unwrap_or_else(|| {
-            DecryptedEntry::Tombstone(flarepass_core::Tombstone {
-                id: item_id.to_string(),
-                deleted_at: now.clone(),
-            })
-        });
-
-    match SyncEngine::resolve_conflict(pending, server_rev, &server_entry) {
-        ConflictResolution::AcceptTombstone { .. } => Ok(Vec::new()),
-        ConflictResolution::AcceptTombstoneAndFork { conflict_copy, .. } => {
-            Ok(vec![prep_put(*conflict_copy, 0)?])
-        }
-        ConflictResolution::MergeAndRetry { merged_item, server_revision } => {
-            Ok(vec![prep_put(*merged_item, server_revision)?])
-        }
-        ConflictResolution::RebaseDeleteWithConflictCopy {
-            tombstone_id,
-            server_revision,
-            deleted_at,
-            conflict_copy,
-        } => {
-            let del_req = SyncEngine::prepare_delete(keys, &tombstone_id, server_revision, &deleted_at)
-                .map_err(|e| e.to_string())?;
-            Ok(vec![prep_put(*conflict_copy, 0)?, (tombstone_id, del_req, None)])
-        }
-    }
+            Push::Delete { item_id: id, deleted_at } => {
+                let req = SyncEngine::prepare_delete(keys, &id, rev(&id), &deleted_at).map_err(|e| e.to_string())?;
+                Ok((id, req, None))
+            }
+        })
+        .collect()
 }

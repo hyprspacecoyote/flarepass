@@ -234,11 +234,16 @@ export class VaultSession {
     return this.op<{ item: VaultItem }>({ op: "session_prepare_save", item, now }).item;
   }
 
-  /** After a 409 and a pull: what to push now (`SyncEngine::resolve_conflict`). Empty = nothing left to do. */
-  rebase(itemId: string, item: VaultItem | null, base: VaultItem | null, deletedAt: string) {
+  /** The writes to make for a queued edit (`SyncEngine::plan_flush`). Empty = nothing left to do. */
+  planFlush(itemId: string, item: VaultItem | null, base: VaultItem | null, baseRevision: number | null, deletedAt: string, now: string) {
     return this.op<{
       pushes: Array<{ kind: "upsert"; item: VaultItem } | { kind: "delete"; item_id: string; deleted_at: string }>;
-    }>({ op: "session_rebase", item_id: itemId, item, base, deleted_at: deletedAt }).pushes;
+    }>({ op: "session_plan_flush", item_id: itemId, item, base, base_revision: baseRevision, deleted_at: deletedAt, now }).pushes;
+  }
+
+  /** The server revision of an item (0 if never saved) and whether it is deleted for good. */
+  revision(itemId: string) {
+    return this.op<{ revision: number; tombstoned: boolean }>({ op: "session_revision", item_id: itemId });
   }
 
   /** Weak (< 12 characters), reused and no-2FA logins. */

@@ -187,9 +187,66 @@ pub enum ConflictResolution {
     },
 }
 
+/// Union of `first` then `second` (deduplicated by `key`, first wins), minus every key that is
+/// in `base` but missing from either side.
+fn merge_keyed<T: Clone, K: Eq + std::hash::Hash>(base: Option<&[T]>, first: &[T], second: &[T], key: impl Fn(&T) -> K) -> Vec<T> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<T> = first.iter().chain(second).filter(|x| seen.insert(key(x))).cloned().collect();
+    if let Some(base) = base {
+        let in_first: HashSet<K> = first.iter().map(&key).collect();
+        let in_second: HashSet<K> = second.iter().map(&key).collect();
+        let removed: HashSet<K> = base.iter().map(&key).filter(|k| !in_first.contains(k) || !in_second.contains(k)).collect();
+        out.retain(|x| !removed.contains(&key(x)));
+    }
+    out
+}
+
+/// A write that flushing a queued edit requires (see `SyncEngine::plan_flush`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Push {
+    /// Save this item (the edit itself, a merge, or a conflict copy under a new id).
+    Upsert { item: VaultItem },
+    /// Delete this id.
+    Delete { item_id: String, deleted_at: String },
+}
+
 pub struct SyncEngine;
 
 impl SyncEngine {
+    /// What to push for a queued edit made when the server was at `base_revision` (None for an
+    /// edit queued without one: always treated as a conflict). If the server has not moved, the
+    /// edit itself; otherwise `resolve_conflict` against the current server state.
+    pub fn plan_flush(state: &LocalVaultState, item_id: &str, pending: PendingOp, base_revision: Option<u64>, now_iso: &str) -> Vec<Push> {
+        let server_rev = state.revisions.get(item_id).copied().unwrap_or(0);
+        let server_tomb = state.tombstoned.contains(item_id);
+        if base_revision == Some(server_rev) && !server_tomb {
+            return match pending {
+                PendingOp::Upsert { local, .. } => vec![Push::Upsert { item: *local }],
+                PendingOp::Delete { item_id, deleted_at } => vec![Push::Delete { item_id, deleted_at }],
+            };
+        }
+        let server_entry = match state.items.get(item_id).filter(|_| !server_tomb) {
+            Some(item) => DecryptedEntry::Item(Box::new(item.clone())),
+            None if server_rev == 0 && !server_tomb => {
+                // Never on the server (a new item queued offline): nothing to conflict with.
+                return match pending {
+                    PendingOp::Upsert { local, .. } => vec![Push::Upsert { item: *local }],
+                    PendingOp::Delete { .. } => Vec::new(),
+                };
+            }
+            None => DecryptedEntry::Tombstone(crate::crypto::Tombstone { id: item_id.to_string(), deleted_at: now_iso.to_string() }),
+        };
+        match Self::resolve_conflict(pending, server_rev, &server_entry) {
+            ConflictResolution::AcceptTombstone { .. } => Vec::new(),
+            ConflictResolution::AcceptTombstoneAndFork { conflict_copy, .. } => vec![Push::Upsert { item: *conflict_copy }],
+            ConflictResolution::MergeAndRetry { merged_item, .. } => vec![Push::Upsert { item: *merged_item }],
+            ConflictResolution::RebaseDeleteWithConflictCopy { tombstone_id, deleted_at, conflict_copy, .. } => {
+                vec![Push::Upsert { item: *conflict_copy }, Push::Delete { item_id: tombstone_id, deleted_at }]
+            }
+        }
+    }
+
     /// Builds an encrypted `PutItemRequest` for creating or updating `item` at `expected_revision + 1`.
     pub fn prepare_put(
         keys: &UnlockedKeys,
@@ -512,8 +569,8 @@ impl SyncEngine {
             out
         };
         merged.domains = merge_str_3way(base.map(|b| b.domains.as_slice()), &first.domains, &second.domains);
-        merged.tags = merge_string_set(&first.tags, &second.tags);
         merged.app_ids = merge_str_3way(base.map(|b| b.app_ids.as_slice()), &first.app_ids, &second.app_ids);
+        merged.tags = merge_str_3way(base.map(|b| b.tags.as_slice()), &first.tags, &second.tags);
 
         // Merge password history AND preserve any losing concurrent password so no secret is ever lost.
         let mut hist: Vec<PasswordHistoryEntry> = Vec::new();
@@ -549,46 +606,13 @@ impl SyncEngine {
         hist.truncate(20);
         merged.password_history = hist;
 
-        // Union-merge attachments by attachment ID.
-        let mut att_seen = HashSet::new();
-        let mut merged_att = Vec::new();
-        for att in first.attachments.iter().chain(second.attachments.iter()) {
-            if att_seen.insert(att.id.as_str()) {
-                merged_att.push(att.clone());
-            }
-        }
-        merged.attachments = merged_att;
-
-        // Union-merge passkeys by credential_id.
-        let mut pk_seen = HashSet::new();
-        let mut merged_pk = Vec::new();
-        for pk in first.passkeys.iter().chain(second.passkeys.iter()) {
-            if pk_seen.insert(pk.credential_id.as_str()) {
-                merged_pk.push(pk.clone());
-            }
-        }
-        merged.passkeys = merged_pk;
-
-        // Union-merge URI match rules (deduplicated by uri + match_mode).
-        let mut uri_seen = HashSet::new();
-        let mut merged_uris = Vec::new();
-        for rule in first.uris.iter().chain(second.uris.iter()) {
-            let key = (rule.uri.as_str(), rule.match_mode as u8);
-            if uri_seen.insert(key) {
-                merged_uris.push(rule.clone());
-            }
-        }
-        merged.uris = merged_uris;
-
-        // Union-merge custom fields by label (LWW winner takes precedence on same label).
-        let mut cf_seen = HashSet::new();
-        let mut merged_cf = Vec::new();
-        for field in first.custom_fields.iter().chain(second.custom_fields.iter()) {
-            if cf_seen.insert(field.label.as_str()) {
-                merged_cf.push(field.clone());
-            }
-        }
-        merged.custom_fields = merged_cf;
+        // Collections keyed by identity: union of both sides, minus whatever either side removed
+        // from `base` (so a URI rule, passkey, attachment or custom field deleted on one device
+        // stays deleted). Without `base`, a plain union.
+        merged.attachments = merge_keyed(base.map(|b| b.attachments.as_slice()), &first.attachments, &second.attachments, |a| a.id.clone());
+        merged.passkeys = merge_keyed(base.map(|b| b.passkeys.as_slice()), &first.passkeys, &second.passkeys, |p| p.credential_id.clone());
+        merged.uris = merge_keyed(base.map(|b| b.uris.as_slice()), &first.uris, &second.uris, |r| (r.uri.clone(), r.match_mode as u8));
+        merged.custom_fields = merge_keyed(base.map(|b| b.custom_fields.as_slice()), &first.custom_fields, &second.custom_fields, |f| f.label.clone());
 
         merged
     }
