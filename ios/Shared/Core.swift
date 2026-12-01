@@ -160,4 +160,21 @@ public final class UnlockedVault {
         let found: Ids = try call("session_search", ["query": query, "include_trashed": includeTrashed])
         return found.ids.compactMap { items[$0] }
     }
+
+    /// The login iOS AutoFill fills for the sites the system names: whatever flarepass-core's
+    /// matcher offers on each (a bare domain identifier is read as https://), preferred login
+    /// first. Nothing else chooses; the AutoFill extension calls only this.
+    public func autofillLogin(serviceIdentifiers: [(identifier: String, isURL: Bool)]) -> VaultItem? {
+        var seen = Set<String>()
+        var matched: [VaultItem] = []
+        for (identifier, isURL) in serviceIdentifiers {
+            let raw = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            let url = isURL || raw.contains("://") ? raw : "https://\(raw)"
+            for item in (try? logins(for: url)) ?? [] where seen.insert(item.id).inserted {
+                matched.append(item)
+            }
+        }
+        return matched.first(where: \.preferredForDomain) ?? matched.first
+    }
 }

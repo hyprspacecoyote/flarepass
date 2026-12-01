@@ -127,6 +127,8 @@ export class Gauntlet {
   pages: SitePages = {};
   libs: Record<string, string> = {};
   items: VaultItem[] = [];
+  /** An extension page used to talk to the background the way the toolbar popup does. */
+  popup?: Page;
 
   async start(items: VaultItem[]): Promise<void> {
     this.items = items;
@@ -505,6 +507,25 @@ export class T {
       if (Date.now() > deadline) throw new Error("app did not record a submission");
       await this.page.waitForTimeout(80);
     }
+  }
+
+  /**
+   * Sends a runtime message as the toolbar popup does (from a trusted extension page), with
+   * `tabId` filled in for the tab showing `url` (default: this fixture's page).
+   */
+  async asPopup<R = Record<string, unknown>>(msg: Record<string, unknown>, url = this.page.url()): Promise<R> {
+    if (!this.g.popup || this.g.popup.isClosed()) {
+      this.g.popup = await this.g.context.newPage();
+      await this.g.popup.goto(`chrome-extension://${new URL(this.g.sw.url()).host}/src/popup/index.html`);
+    }
+    return this.g.popup.evaluate(
+      async ({ msg, url }) => {
+        const tab = (await chrome.tabs.query({})).find((t) => t.url === url);
+        if (!tab?.id) throw new Error(`tab not found for ${url}`);
+        return chrome.runtime.sendMessage({ ...msg, tabId: tab.id, tabUrl: url });
+      },
+      { msg, url },
+    ) as Promise<R>;
   }
 
   /** Sends FILL_CREDENTIALS straight to the tab's top frame from the service worker (popup/shortcut path). */

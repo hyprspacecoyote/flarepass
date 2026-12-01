@@ -532,14 +532,25 @@ function project(cat: string, req: Record<string, unknown>, result: unknown): un
   }
 }
 
+/** corpus-v1 with the documented supersessions (test-vectors/corpus-v1.superseded.json) applied. */
 function corpusLines(): Array<{ cat: string; req: Record<string, unknown>; expect: { ok: boolean; result?: unknown } }> {
   const gz = fs.readFileSync(path.join(VW_ROOT, "test-vectors/corpus-v1.jsonl.gz"));
-  return zlib
+  const lines = zlib
     .gunzipSync(gz)
     .toString("utf8")
     .split("\n")
     .filter(Boolean)
     .map((l) => JSON.parse(l));
+  const superseded = JSON.parse(fs.readFileSync(path.join(VW_ROOT, "test-vectors/corpus-v1.superseded.json"), "utf8")) as Array<{
+    line: number;
+    cat: string;
+    expect: { ok: boolean; result?: unknown };
+  }>;
+  for (const s of superseded) {
+    if (lines[s.line]?.cat !== s.cat) throw new Error(`supersession for line ${s.line} names the wrong case`);
+    lines[s.line].expect = s.expect;
+  }
+  return lines;
 }
 
 describe("3-runtime differential oracle (native Rust vs WebAssembly vs Swift/UniFFI)", () => {
@@ -589,6 +600,24 @@ describe("3-runtime differential oracle (native Rust vs WebAssembly vs Swift/Uni
     expect(lines.length).toBe(6010);
     console.log(`[DIFF ORACLE] corpus-v1: ${lines.length} cases x 3 runtimes, 0 divergences`);
   }, 1_800_000);
+
+  it("every runtime passes the autofill regression vectors (test-vectors/autofill-regressions.jsonl)", async () => {
+    const rows = fs
+      .readFileSync(path.join(VW_ROOT, "test-vectors/autofill-regressions.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { desc: string; req: Record<string, unknown>; expect_ids: string[] });
+    const failures: string[] = [];
+    for (const r of rows) {
+      const got = await all(r.req);
+      for (const n of names) {
+        const ids = (got[n].result as { ids?: string[] } | undefined)?.ids;
+        if (JSON.stringify(ids) !== JSON.stringify(r.expect_ids)) failures.push(`${r.desc} on ${n}: ${JSON.stringify(got[n])}`);
+      }
+    }
+    expect(failures, failures.join("\n")).toEqual([]);
+    expect(rows.length).toBeGreaterThanOrEqual(27);
+  });
 
   it("every runtime reproduces all 31,528 psl-v1 site groupings (Public Suffix List 2026-11-29)", async () => {
     const rows = fs

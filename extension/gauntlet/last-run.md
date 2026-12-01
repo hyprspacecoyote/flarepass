@@ -1,6 +1,6 @@
-# Flarepass gauntlet — 2026-12-01T10:45:33.999Z
+# Flarepass gauntlet — 2026-12-01T11:03:25.028Z
 
-positive: 59/59 · decoy: 24/24 · security: 14/14 · ceiling: 1/1
+positive: 59/59 · decoy: 24/24 · security: 15/15 · ceiling: 1/1
 
 | ID | Kind | Category | Fixture | Result |
 |---|---|---|---|---|
@@ -102,3 +102,4 @@ positive: 59/59 · decoy: 24/24 · security: 14/14 · ceiling: 1/1
 | S96 | security | passkey | Conditional mediation never resolves without a user click (no silent sign-in) | PASS |
 | P97 | positive | passkey | Fresh about:blank iframe's navigator.credentials is intercepted too (match_about_blank) | PASS |
 | C98 | ceiling | dom | Canvas-rendered login (no DOM <input> exists; e.g. Flutter CanvasKit) | PASS |
+| S99 | security | entrypoints | Every fill entrypoint refuses look-alike, typosquat, PSL sibling, homograph, downgrade and userinfo pages | PASS |

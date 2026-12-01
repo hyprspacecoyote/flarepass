@@ -1,5 +1,7 @@
 pub mod bridge;
 pub mod session;
+#[cfg(feature = "spec")]
+pub mod spec;
 pub mod crypto;
 pub mod error;
 pub mod generator;

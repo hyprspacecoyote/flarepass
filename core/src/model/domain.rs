@@ -224,6 +224,12 @@ pub fn match_uri_rule(rule: &UriRule, target_url: &str) -> Option<u8> {
     if raw.is_empty() {
         return None;
     }
+    // Every mode: only web pages, and no plain-http page unless the rule itself says http://
+    // (or the page is on loopback / a private LAN). Regex and exact rules included.
+    let target_host = normalize_host(target_url)?;
+    if !is_scheme_compatible(raw, target_url, &target_host) {
+        return None;
+    }
     match rule.match_mode {
         UriMatchMode::Never => None,
         UriMatchMode::Exact => {
@@ -267,10 +273,6 @@ pub fn match_uri_rule(rule: &UriRule, target_url: &str) -> Option<u8> {
             }
         }
         UriMatchMode::Host => {
-            let target_host = normalize_host(target_url)?;
-            if !is_scheme_compatible(raw, target_url, &target_host) {
-                return None;
-            }
             let rule_hp = normalize_host_with_port(raw)?;
             let target_hp = normalize_host_with_port(target_url)?;
             if rule_hp == target_hp {
@@ -281,10 +283,6 @@ pub fn match_uri_rule(rule: &UriRule, target_url: &str) -> Option<u8> {
         }
         UriMatchMode::BaseDomain => {
             let rule_host = normalize_host(raw)?;
-            let target_host = normalize_host(target_url)?;
-            if !is_scheme_compatible(raw, target_url, &target_host) {
-                return None;
-            }
             if rule_host == target_host {
                 Some(2)
             } else {

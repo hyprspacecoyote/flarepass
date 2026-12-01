@@ -72,3 +72,10 @@ imports) agreed bit for bit across all runtimes that implement it.
 `corpus-v1.summary.tsv` lists the final per-category counts. Each case that still differs
 from `expect` names the dissenting runtime in `diverge`, so the old behaviour stays on
 record.
+
+## Superseded cases
+
+`corpus-v1.superseded.json` replaces the expectation of individual corpus lines where the
+pre-collapse behaviour was a bug, with the reason. Each is also a vector in
+`autofill-regressions.jsonl`. Today: 2 lines, both the Phase 2 counterexample in which a
+`regex` rule filled a plain-`http://` page (every pre-collapse runtime did).

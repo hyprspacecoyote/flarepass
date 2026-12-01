@@ -1,0 +1,20 @@
+[
+  {
+    "line": 4950,
+    "cat": "domain_match_items",
+    "expect": {
+      "ok": true,
+      "result": {}
+    },
+    "reason": "Phase 2 counterexample: the regex rule 'sub.münchen.de' filled the plain-http page http://sub.münchen.de:8096/login (all three pre-collapse runtimes did). Every rule mode now refuses http:// pages unless the rule says http:// or the host is loopback/LAN."
+  },
+  {
+    "line": 5015,
+    "cat": "domain_match_items",
+    "expect": {
+      "ok": true,
+      "result": {}
+    },
+    "reason": "Phase 2 counterexample: the unanchored regex rule 'x.com' filled the plain-http page http://money.x.com/login (all three pre-collapse runtimes did); same fix."
+  }
+]

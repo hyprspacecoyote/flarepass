@@ -845,6 +845,50 @@ add("ceiling", "dom", "Canvas-rendered login (no DOM <input> exists; e.g. Flutte
 export const FIXTURES = F;
 
 /** Vault items seeded before the run. */
+// ===== Every fill entrypoint goes through the Rust matcher (Phase 2) =======================
+// For each attacker page: the popup's "logins for this site" list is empty and the popup's Fill
+// button refuses every saved login (no fields change). The inline-menu path is covered per page
+// above (refuses()); the keyboard shortcut uses the same matcher and the same fillItemIntoTab gate.
+const ATTACKERS = [
+  "https://acme-bank.com.evil-login.net/", // look-alike
+  "https://acrne-bank.com/", // typosquat
+  "https://evil.github.io/", // private PSL sibling of victim.github.io
+  "https://xn--cme-bank-6ve.com/", // IDN homograph (Cyrillic а)
+  "http://acme-bank.com/login", // plain-http downgrade
+  "https://acme-bank.com@evil-login.net/", // userinfo: the site is evil-login.net
+];
+add("security", "entrypoints", "Every fill entrypoint refuses look-alike, typosquat, PSL sibling, homograph, downgrade and userinfo pages", VICTIM, {
+  "https://acme-bank.com/login": doc("Acme Bank", loginForm),
+  "https://acme-bank.com.evil-login.net/": doc("Acme Bank", loginForm),
+  "https://acrne-bank.com/": doc("Acme Bank", loginForm),
+  "https://evil.github.io/": doc("Login", loginForm),
+  "https://xn--cme-bank-6ve.com/": doc("Acme Bank", loginForm),
+  "http://acme-bank.com/login": doc("Acme Bank", loginForm),
+  "https://evil-login.net/": doc("Acme Bank", loginForm),
+}, async (t) => {
+  const logins = t.g.items.filter((i) => i.type === "login");
+  const victim = logins.find((i) => i.domains.includes(VICTIM));
+  assert(victim, "victim login is seeded");
+  // Positive control: the real site lists and fills the victim login, so the refusals below mean something.
+  await t.goto("https://acme-bank.com/login");
+  const own = await t.asPopup<{ matched: Array<{ id: string }> }>({ type: "QUERY_ITEMS", url: t.page.url(), query: "" });
+  assert(own.matched.some((m) => m.id === victim.id), "victim login is offered on its own site");
+  const filled = await t.asPopup<{ ok: boolean; filled?: boolean }>({ type: "FILL_ITEM", id: victim.id });
+  assert(filled.ok && filled.filled, `victim login fills on its own site: ${JSON.stringify(filled)}`);
+  for (const url of ATTACKERS) {
+    await t.goto(url);
+    const here = t.page.url();
+    const listed = await t.asPopup<{ matched: unknown[] }>({ type: "QUERY_ITEMS", url: here, query: "" });
+    assert(listed.matched.length === 0, `${here}: popup offered ${JSON.stringify(listed.matched)}`);
+    for (const item of logins) {
+      const r = await t.asPopup<{ ok: boolean; filled?: boolean }>({ type: "FILL_ITEM", id: item.id }, here);
+      assert(!r.ok && !r.filled, `${here}: popup filled ${item.domains[0]} (${JSON.stringify(r)})`);
+    }
+    const vals = await t.page.evaluate(() => [...document.querySelectorAll("input")].map((i) => i.value));
+    assert(vals.every((v) => v === ""), `${here}: credentials were injected`);
+  }
+}, { seed: false });
+
 export function seedItems(): Cred[] {
   const out = new Map<string, Cred>();
   for (const f of F) {

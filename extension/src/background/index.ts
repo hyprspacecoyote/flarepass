@@ -240,23 +240,38 @@ function extractTrustedWebSender(
   return { originUrl, crossOrigin };
 }
 
+/** Set only by the toolbar popup's "Fill anyway (this site doesn't match)" button. */
+const USER_FORCED_FILL = Symbol("user pressed Fill anyway in the toolbar popup");
+
+/**
+ * The only place a page receives a saved item (the only sender of FILL_CREDENTIALS).
+ * A login goes only where flarepass-core's matcher offers it (`store.offers`); cards and
+ * identities are not tied to a site and always need a click in extension UI. The single
+ * exception is a login the user explicitly forced from the toolbar popup.
+ */
 async function fillItemIntoTab(
   tabId: number,
   tabUrl: string,
   item: VaultItem,
   frameId = 0,
   confirmedFullForm = false,
+  override?: typeof USER_FORCED_FILL,
 ): Promise<{ filled: boolean; totpCopied: boolean; totpRolledOver: boolean }> {
+  const refused = { filled: false, totpCopied: false, totpRolledOver: false };
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(tabUrl);
   } catch {
-    return { filled: false, totpCopied: false, totpRolledOver: false };
+    return refused;
   }
   if (!isAllowedWebProtocol(parsedUrl)) {
-    return { filled: false, totpCopied: false, totpRolledOver: false };
+    return refused;
   }
   const settings = await loadSettings();
+  const isLogin = item.type !== "card" && item.type !== "identity";
+  if (isLogin && override !== USER_FORCED_FILL && !store.offers(item.id, tabUrl, settings.never_fill_domains)) {
+    return refused;
+  }
   const expectedOrigin = parsedUrl.origin;
 
   let totpCodeToUse: string | undefined;
@@ -461,7 +476,8 @@ async function authorizeAndFillItem(
     if (!decision.approved) return { ok: false, error: "Cancelled" };
     confirmedFullForm = true;
   }
-  const res = await fillItemIntoTab(tabId, tabUrl, item, opts.frameId ?? 0, confirmedFullForm);
+  const forced = opts.fromPopup && opts.forceDomainMismatch ? USER_FORCED_FILL : undefined;
+  const res = await fillItemIntoTab(tabId, tabUrl, item, opts.frameId ?? 0, confirmedFullForm, forced);
   return { ok: true, ...res };
 }
 
@@ -835,7 +851,8 @@ async function handleMessage(
 
     case "FILL_ITEM": {
       const tabId = Number(msg.tabId);
-      const tabUrl = String(msg.tabUrl ?? "");
+      // Match against what the tab shows now, not the URL the popup saw when it opened.
+      const tabUrl = tabId ? ((await chrome.tabs.get(tabId).catch(() => null))?.url ?? "") : "";
       if (!tabId || !tabUrl) return { ok: false, error: "Missing active tab" };
       const settings = await loadSettings();
       return authorizeAndFillItem(tabId, tabUrl, String(msg.id ?? ""), settings.never_fill_domains, {

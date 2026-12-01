@@ -86,3 +86,29 @@ private func envelope(_ result: [String: Any]) throws -> EncryptedItem {
     #expect(throws: CoreError.self) { try vault.applyPull(SyncPullResponse(latestSyncSeq: 3, items: [encA1])) }
     #expect(throws: CoreError.self) { try vault.applyPull(SyncPullResponse(latestSyncSeq: 1, items: [])) } // cursor rollback
 }
+
+/// Phase 2: iOS AutoFill fills only what flarepass-core's matcher offers.
+@Test func swiftAutoFillChoosesOnlyThroughTheCoreMatcher() throws {
+    let key = Data(repeating: 3, count: 32)
+    let k = key.base64EncodedString()
+    let victim = "33333333-3333-4333-8333-333333333333"
+    let enc = try envelope(raw(["op": "encrypt_item", "vault_key_b64": k, "item": item(victim, title: "Acme", domain: "acme-bank.com", password: "pw"), "revision": 1, "updated_at": "t"]))
+    let vault = try UnlockedVault(vaultKey: key, cached: [enc])
+
+    #expect(vault.autofillLogin(serviceIdentifiers: [("acme-bank.com", false)])?.id == victim)
+    #expect(vault.autofillLogin(serviceIdentifiers: [("https://login.acme-bank.com/x", true)])?.id == victim)
+    for attacker in [
+        ("acme-bank.com.evil-login.net", false), ("acrne-bank.com", false), ("xn--cme-bank-6ve.com", false),
+        ("аcme-bank.com", false), ("http://acme-bank.com/login", true), ("https://acme-bank.com@evil-login.net/", true),
+        ("javascript:alert(1)", true), ("", false),
+    ] {
+        #expect(vault.autofillLogin(serviceIdentifiers: [attacker]) == nil, "offered on \(attacker.0)")
+    }
+
+    // The AutoFill extension itself chooses only through autofillLogin: no host or domain logic of its own.
+    let source = try String(contentsOf: repo.appendingPathComponent("ios/AutoFillExtension/CredentialProviderViewController.swift"), encoding: .utf8)
+    #expect(source.contains(".autofillLogin(") && source.components(separatedBy: "completeRequest(withSelectedCredential").count == 2)
+    for forbidden in [".domains", "hasSuffix", "host", "logins(for", ".items"] {
+        #expect(!source.contains(forbidden), "AutoFill extension has its own matching: \(forbidden)")
+    }
+}
