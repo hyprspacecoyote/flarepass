@@ -50,6 +50,13 @@ fn no_login_crosses_any_public_suffix_boundary() {
             !match_items_for_url_with_rules([&item], &format!("https://{host}/"), &[]).is_empty(),
             "login for {host} was not offered on its own host"
         );
+        // `www.` in front of a bare public suffix is its own registrable domain.
+        let mut bare = VaultItem::new_login("x", "t");
+        bare.domains = vec![suffix.to_string()];
+        assert!(
+            match_items_for_url_with_rules([&bare], &format!("https://www.{suffix}/"), &[]).is_empty(),
+            "login for the suffix {suffix} was offered on www.{suffix}"
+        );
         checked += 1;
     }
     assert!(checked > 10_000, "only {checked} PSL rows checked");

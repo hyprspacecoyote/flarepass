@@ -1,0 +1,38 @@
+# One vault core
+
+All vault logic lives in `core/` (Rust). The browser extension runs it as WebAssembly
+(`bindings/wasm`), the iOS app and AutoFill extension link it through UniFFI
+(`bindings/ffi`), and the desktop app and CLI link it directly. Non-Rust clients make one
+call, `bridge::call(json)`, and `core/src/bridge.rs` lists every operation. Typed wrappers:
+`extension/src/lib/core.ts` and `ios/Shared/Core.swift`.
+
+What lives in the core: Argon2id and HKDF, AES-GCM envelopes, wrapped vault keys, PIN blobs,
+the offline-queue envelope, the item model, the unlocked vault (`session.rs`: server state,
+queued edits, site index), sync-pull validation, password history and the 409 rebase policy,
+host normalisation and the Public Suffix List, login matching, never-fill, WebAuthn RP IDs,
+search, vault health, HIBP hashing, TOTP, the generator, and the Bitwarden, 1Password, CSV and
+Ente importers.
+
+`test-vectors/CORPUS.md` records how this was proven to match the three implementations it
+replaced.
+
+## What stays outside the core, and why
+
+| Piece | Where | Why it is not in the core |
+| --- | --- | --- |
+| Passkey creation and ES256 signing | `extension/src/lib/webauthn.ts` | Only one implementation exists (WebCrypto ECDSA P-256 plus CTAP2 CBOR), so nothing is duplicated. RP-ID validation, the security decision, is in the core. |
+| Argon2id cost | — | No measured reason to keep `hash-wasm`: Rust in WebAssembly takes 93 ms against `hash-wasm`'s 96 ms at 64 MiB / 3 passes (Node), and 79 ms against 101 ms before the login request in Chromium (`docs/PERFORMANCE.md`). It was removed. |
+| The WebAssembly module in the MV3 service worker | — | 3.7 MB, initialised in 2.8 ms (V8 compiles it lazily). The Chromium (99/99) and Firefox/Zen (11/11) gauntlets run against it. No native fallback was needed. |
+| iOS AutoFill memory | — | The AutoFill extension never runs Argon2id (the vault key comes from the Keychain). Opening a 10,000-item vault through UniFFI peaked at 119 MB RSS, against 105 MB for native Rust given the same 9.6 MB request; the Swift layer adds about 14 MB. Typical vaults (hundreds of items) use a small fraction of that. |
+| Folder/category labels for display | `ui/categories.ts` | Shared by the extension popup and the desktop frontend, and synchronous in both. It has its own small host helper (`hostname` minus `www.`), used only to pick a display category, never to decide a fill. |
+| Port-scope toggles in the popup | `extension/src/lib/item-meta.ts` | UI editing of an item's `uris`; it reads hosts and ports through the core. |
+| Type declarations | `extension/src/lib/types.ts`, `ios/Shared/VaultModels.swift` | Shapes of the JSON the bridge returns, with no logic (the Swift models are plain `Codable` views with no decoding defaults of their own). The Rust model types zeroize on drop, which rules out generating them with UniFFI. |
+| The Worker | `worker/` | The server is out of scope: it stores opaque ciphertext and has no client-side vault logic. |
+
+## Building
+
+- **Extension:** `npm run build`, `npm test` and `npm run typecheck` build the WebAssembly core
+  first (`extension/scripts/build-core.mjs`, git-ignored output in `extension/src/core-wasm/`).
+- **iOS:** run `ios/build-core.sh` (git-ignored output in `ios/CoreFFI/`) before `swift test`
+  or an Xcode build. It builds arm64 slices only (Apple Silicon Mac, iPhone, simulator on Apple
+  Silicon); an Intel Mac would need an `x86_64-apple-darwin` slice added.

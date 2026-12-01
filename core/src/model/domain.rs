@@ -65,15 +65,24 @@ fn parse_web_url(input: &str) -> Option<Url> {
     }
 }
 
-/// Strips a single leading `www.` ONLY when the remainder still contains a dot
-/// (prevents collapsing `www.com` -> `com`, `www.ck` -> `ck`, or `www.localhost` -> `localhost`).
+/// Strips one leading `www.` when it is just a label inside a site: the host's registrable
+/// domain (by the Public Suffix List) must be shorter than the host. So `www.github.com` ->
+/// `github.com`, but `www.github.io`, `www.co.uk`, `www.com` and `www.localhost` stay as they
+/// are: there `www` is itself the registrable label, owned by someone other than the suffix.
 fn strip_leading_www(host: &str) -> &str {
-    if let Some(rest) = host.strip_prefix("www.") {
-        if rest.contains('.') {
-            return rest;
-        }
+    match host.strip_prefix("www.") {
+        Some(rest) if psl::domain_str(host).is_some_and(|site| site.len() < host.len()) => rest,
+        _ => host,
     }
-    host
+}
+
+/// eTLD+1 of an already-normalized host; the host itself for IPs, `localhost` and bare suffixes.
+fn group_of_host(host: &str) -> String {
+    let unbracketed = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if host == "localhost" || unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    psl::domain_str(host).unwrap_or(host).to_string()
 }
 
 fn has_explicit_port(normalized_host_with_port: &str) -> bool {
@@ -119,19 +128,7 @@ pub fn normalize_host(input: &str) -> Option<String> {
 /// Computes the grouping key (eTLD+1) for a URL or hostname using the Public Suffix List.
 /// Falls back to the normalized host for IPs, `localhost`, or private/bare suffixes.
 pub fn site_group_key(input: &str) -> Option<String> {
-    let host = normalize_host(input)?;
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&host);
-    if host == "localhost" || unbracketed.parse::<std::net::IpAddr>().is_ok() {
-        return Some(host);
-    }
-
-    match psl::domain_str(&host) {
-        Some(registrable) => Some(registrable.to_string()),
-        None => Some(host),
-    }
+    normalize_host(input).map(|host| group_of_host(&host))
 }
 
 /// WebAuthn §5.1.3 relying-party check: `rp_id` must be a registrable domain (not a bare
@@ -286,8 +283,10 @@ pub fn match_uri_rule(rule: &UriRule, target_url: &str) -> Option<u8> {
             if rule_host == target_host {
                 Some(2)
             } else {
-                let target_group = site_group_key(&target_host)?;
-                let rule_group = site_group_key(&rule_host)?;
+                // Groups come from the normalized hosts directly: normalizing twice would strip a
+                // second `www.` and cross into another registrable domain.
+                let target_group = group_of_host(&target_host);
+                let rule_group = group_of_host(&rule_host);
                 if rule_group == target_group {
                     Some(1)
                 } else {
@@ -361,7 +360,7 @@ pub fn match_items_for_url_with_rules<'a>(
     let Some(target_host) = normalize_host(target_url) else {
         return Vec::new();
     };
-    let target_group = site_group_key(&target_host);
+    let target_group = Some(group_of_host(&target_host));
 
     let mut scored: Vec<(u8, &'a VaultItem)> = items
         .into_iter()
@@ -385,7 +384,7 @@ pub fn match_items_for_url_with_rules<'a>(
                     };
                     if h == target_host {
                         best_tier = best_tier.max(2);
-                    } else if target_group.is_some() && site_group_key(&h) == target_group {
+                    } else if target_group.as_deref() == Some(group_of_host(&h).as_str()) {
                         best_tier = best_tier.max(1);
                     }
                 }

@@ -113,3 +113,35 @@ fn base64(k: [u8; 32]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(k)
 }
+
+#[test]
+fn saving_a_new_password_records_the_old_one_once() {
+    use flarepass_core::session::Rebase;
+    let mut s = VaultSession::new(KEY);
+    let mut a = item(&id(1), "github.com");
+    a.password = Some("old".into());
+    s.stage(&a.id, Some(a.clone()));
+    let mut edit = a.clone();
+    edit.password = Some("new".into());
+    let saved = s.prepare_save(edit.clone(), "t2");
+    assert_eq!(saved.password_history.iter().map(|h| h.password.as_str()).collect::<Vec<_>>(), ["old"]);
+    s.stage(&a.id, Some(saved.clone()));
+    // Saving again without a change adds nothing; a second change stacks newest first.
+    assert_eq!(s.prepare_save(saved.clone(), "t3").password_history.len(), 1);
+    let mut again = saved;
+    again.password = Some("newer".into());
+    let hist: Vec<String> = s.prepare_save(again, "t4").password_history.iter().map(|h| h.password.clone()).collect();
+    assert_eq!(hist, ["new", "old"]);
+
+    // 409 on an item the server deleted: a conflict copy under a new id, never the old id.
+    let tomb = keys().encrypt_tombstone(&a.id, 9, "t9").unwrap();
+    s.commit(&tomb, None).unwrap();
+    match s.rebase_after_conflict(&a.id, Some(a.clone()), "t10") {
+        Rebase::Retry { item: Some(copy) } => {
+            assert_ne!(copy.id, a.id);
+            assert!(copy.title.ends_with(" (Conflict Copy)"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(s.rebase_after_conflict(&a.id, None, "t10"), Rebase::Done));
+}

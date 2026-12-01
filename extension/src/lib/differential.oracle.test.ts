@@ -463,10 +463,9 @@ function ensureOracleBinaries(): { rustBin: string; swiftBin: string } {
   }
 
   const iosDir = path.join(VW_ROOT, "ios");
-  if (!fs.existsSync(path.join(iosDir, "CoreFFI/FlarepassCoreFFI.xcframework"))) {
-    const ffi = spawnSync(path.join(iosDir, "build-core.sh"), [], { cwd: iosDir, encoding: "utf8" });
-    if (ffi.status !== 0) throw new Error(`Failed to build the Swift core (ios/build-core.sh):\n${ffi.stderr}`);
-  }
+  // Always rebuild (incremental): a stale xcframework would test yesterday's core in Swift.
+  const ffi = spawnSync(path.join(iosDir, "build-core.sh"), [], { cwd: iosDir, encoding: "utf8" });
+  if (ffi.status !== 0) throw new Error(`Failed to build the Swift core (ios/build-core.sh):\n${ffi.stderr}`);
   const buildSwift = spawnSync("swift", ["build", "--product", "FlarepassOracle"], {
     cwd: iosDir,
     encoding: "utf8",

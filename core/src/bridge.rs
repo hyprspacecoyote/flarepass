@@ -40,6 +40,20 @@ const VAULT_KEY_AAD: &[u8] = b"vw-v1:vault-key";
 static SESSIONS: Mutex<BTreeMap<u64, VaultSession>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
+/// Master keys derived for a login, by handle, so the master and wrap keys never leave Rust:
+/// callers get the auth key (sent to the server) and, after unwrapping, the vault key.
+/// `key_close` zeroizes one.
+static MASTER_KEYS: Mutex<BTreeMap<u64, Zeroizing<[u8; KEY_LEN]>>> = Mutex::new(BTreeMap::new());
+
+fn master_key(handle: u64) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
+    MASTER_KEYS
+        .lock()
+        .map_err(|_| "key lock poisoned".to_string())?
+        .get(&handle)
+        .cloned()
+        .ok_or_else(|| "master key was closed".to_string())
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
@@ -48,6 +62,11 @@ enum Request {
     ValidateKdf { kdf: KdfParams },
     KdfNoDowngrade { pinned: KdfParams, incoming: KdfParams },
     DeriveMasterKey { password: String, kdf: KdfParams },
+    KeyDerive { password: String, kdf: KdfParams },
+    KeyUnwrap { key: u64, wrapped: WrappedVaultKey },
+    KeyNewVault { key: u64 },
+    KeyWrap { key: u64, vault_key_b64: String },
+    KeyClose { key: u64 },
     SplitMasterKey { master_key_b64: String },
     WrapVaultKey { wrap_key_b64: String, vault_key_b64: String },
     UnwrapVaultKey { wrap_key_b64: String, wrapped: WrappedVaultKey },
@@ -129,6 +148,8 @@ enum Request {
     SessionRevision { item_id: String },
     SessionServerItem { item_id: String },
     SessionHealth {},
+    SessionPrepareSave { item: VaultItem, now: String },
+    SessionRebase { item_id: String, item: Option<VaultItem>, now: String },
     NormalizeServerOrigin { url: String },
 }
 
@@ -143,14 +164,15 @@ struct Response {
 
 /// Runs one request and returns the JSON response line (never panics on bad input).
 pub fn call(request_json: &str) -> String {
-    // Typed in one pass (no intermediate `Value` tree: a 10,000-item load would triple memory).
+    // One typed pass; `handle` names the session for `session_*` requests.
     #[derive(Deserialize)]
-    struct Handle {
+    struct Envelope {
+        #[serde(flatten)]
+        req: Request,
+        #[serde(default)]
         handle: Option<u64>,
     }
-    let bytes = request_json.as_bytes();
-    let parsed = crate::json::from_slice::<Request>(bytes)
-        .and_then(|req| Ok((req, crate::json::from_slice::<Handle>(bytes)?.handle)));
+    let parsed = crate::json::from_slice::<Envelope>(request_json.as_bytes()).map(|e| (e.req, e.handle));
     let resp = match parsed {
         Ok((req, session)) => match handle(req, session) {
             Ok(result) => Response { ok: true, result: Some(result), error: None },
@@ -264,6 +286,12 @@ fn handle(req: Request, session: Option<u64>) -> R {
                 .collect();
             Ok(json!({ "matches": found }))
         }),
+        Request::SessionPrepareSave { item, now } => {
+            with_session(session, |s| Ok(json!({ "item": s.prepare_save(item, &now) })))
+        }
+        Request::SessionRebase { item_id, item, now } => {
+            with_session(session, |s| Ok(json!(s.rebase_after_conflict(&item_id, item, &now))))
+        }
         Request::SessionHealth {} => with_session(session, |s| {
             let logins: Vec<VaultItem> = s.items().cloned().collect();
             let report = crate::model::organize::analyze_vault_health(&logins);
@@ -291,6 +319,35 @@ fn handle(req: Request, session: Option<u64>) -> R {
             let mk = derive_master_key(&password, &kdf).map_err(err)?;
             Ok(json!({ "master_key_b64": B64.encode(*mk) }))
         }
+        Request::KeyDerive { password, kdf } => {
+            let mk = derive_master_key(&password, &kdf).map_err(err)?;
+            let (auth, _) = split_master_key(&mk).map_err(err)?;
+            let key = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+            MASTER_KEYS.lock().map_err(|_| "key lock poisoned".to_string())?.insert(key, mk);
+            Ok(json!({ "key": key, "auth_key_b64": B64.encode(*auth) }))
+        }
+        Request::KeyUnwrap { key, wrapped } => {
+            let (_, wrap) = split_master_key(&*master_key(key)?).map_err(err)?;
+            Ok(json!({ "vault_key_b64": B64.encode(*unwrap_vault_key(&wrap, &wrapped)?) }))
+        }
+        Request::KeyNewVault { key } => {
+            let (_, wrap) = split_master_key(&*master_key(key)?).map_err(err)?;
+            new_vault_key(&wrap)
+        }
+        Request::KeyWrap { key, vault_key_b64 } => {
+            let (_, wrap) = split_master_key(&*master_key(key)?).map_err(err)?;
+            let vk = key32(&vault_key_b64)?;
+            let (nonce_b64, ciphertext_b64) = encrypt_aes_gcm(&wrap, &*vk, VAULT_KEY_AAD).map_err(err)?;
+            let wrapped = WrappedVaultKey { version: ENVELOPE_VERSION.into(), nonce_b64, ciphertext_b64 };
+            if *unwrap_vault_key(&wrap, &wrapped)? != *vk {
+                return Err("vault key wrap self-verification failed".into());
+            }
+            Ok(json!({ "wrapped": wrapped }))
+        }
+        Request::KeyClose { key } => {
+            MASTER_KEYS.lock().map_err(|_| "key lock poisoned".to_string())?.remove(&key);
+            Ok(json!({}))
+        }
         Request::SplitMasterKey { master_key_b64 } => {
             let (auth, wrap) = split_master_key(&*key32(&master_key_b64)?).map_err(err)?;
             Ok(json!({ "auth_key_b64": B64.encode(*auth), "wrap_key_b64": B64.encode(*wrap) }))
@@ -310,17 +367,7 @@ fn handle(req: Request, session: Option<u64>) -> R {
             let vk = unwrap_vault_key(&wrap, &wrapped)?;
             Ok(json!({ "auth_key_b64": B64.encode(*auth), "vault_key_b64": B64.encode(*vk) }))
         }
-        Request::NewVaultKey { wrap_key_b64 } => {
-            let wrap = key32(&wrap_key_b64)?;
-            let vk = Zeroizing::new(crate::crypto::aead::random_bytes::<KEY_LEN>().map_err(err)?);
-            let (nonce_b64, ciphertext_b64) = encrypt_aes_gcm(&wrap, &*vk, VAULT_KEY_AAD).map_err(err)?;
-            let wrapped = WrappedVaultKey { version: ENVELOPE_VERSION.into(), nonce_b64, ciphertext_b64 };
-            // Self-verify so a faulty wrap can never overwrite the server copy.
-            if *unwrap_vault_key(&wrap, &wrapped)? != *vk {
-                return Err("vault key wrap self-verification failed".into());
-            }
-            Ok(json!({ "vault_key_b64": B64.encode(*vk), "wrapped": wrapped }))
-        }
+        Request::NewVaultKey { wrap_key_b64 } => new_vault_key(&*key32(&wrap_key_b64)?),
         Request::PinWrap { payload_b64, pin } => {
             let payload = Zeroizing::new(B64.decode(payload_b64).map_err(err)?);
             Ok(json!({ "blob": wrap_bytes_for_local_pin(&payload, &pin).map_err(err)? }))
@@ -446,6 +493,18 @@ fn handle(req: Request, session: Option<u64>) -> R {
             }))
         }
     }
+}
+
+/// A fresh random vault key wrapped under `wrap`, verified to unwrap before it is returned so a
+/// faulty wrap can never overwrite the server copy.
+fn new_vault_key(wrap: &[u8; KEY_LEN]) -> R {
+    let vk = Zeroizing::new(crate::crypto::aead::random_bytes::<KEY_LEN>().map_err(err)?);
+    let (nonce_b64, ciphertext_b64) = encrypt_aes_gcm(wrap, &*vk, VAULT_KEY_AAD).map_err(err)?;
+    let wrapped = WrappedVaultKey { version: ENVELOPE_VERSION.into(), nonce_b64, ciphertext_b64 };
+    if *unwrap_vault_key(wrap, &wrapped)? != *vk {
+        return Err("vault key wrap self-verification failed".into());
+    }
+    Ok(json!({ "vault_key_b64": B64.encode(*vk), "wrapped": wrapped }))
 }
 
 fn unwrap_vault_key(wrap: &[u8; KEY_LEN], wrapped: &WrappedVaultKey) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {

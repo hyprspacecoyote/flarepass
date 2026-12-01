@@ -98,6 +98,40 @@ export const wrapVaultKey = (wrapKeyB64: string, vaultKeyB64: string) =>
 export const unlockFromMaster = (masterKeyB64: string, wrapped: WrappedVaultKey) =>
   op<{ auth_key_b64: string; vault_key_b64: string }>({ op: "unlock_from_master", master_key_b64: masterKeyB64, wrapped });
 
+/**
+ * A master key derived (Argon2id) inside the Rust core and kept there: only the auth key (sent to
+ * the server) and, once unwrapped, the vault key ever reach JavaScript. `close()` zeroizes it.
+ */
+export class MasterKey {
+  readonly authKeyB64: string;
+  private readonly key: number;
+
+  constructor(password: string, kdf: KdfParams) {
+    const r = op<{ key: number; auth_key_b64: string }>({ op: "key_derive", password, kdf });
+    this.key = r.key;
+    this.authKeyB64 = r.auth_key_b64;
+  }
+
+  /** The vault key inside `wrapped` (the server's copy). */
+  unwrap(wrapped: WrappedVaultKey): string {
+    return op<{ vault_key_b64: string }>({ op: "key_unwrap", key: this.key, wrapped }).vault_key_b64;
+  }
+
+  /** A new random vault key and its wrapped copy for the server. */
+  newVault(): { vault_key_b64: string; wrapped: WrappedVaultKey } {
+    return op({ op: "key_new_vault", key: this.key });
+  }
+
+  /** `vaultKeyB64` wrapped under this master key (master password rotation). */
+  wrap(vaultKeyB64: string): WrappedVaultKey {
+    return op<{ wrapped: WrappedVaultKey }>({ op: "key_wrap", key: this.key, vault_key_b64: vaultKeyB64 }).wrapped;
+  }
+
+  close(): void {
+    op({ op: "key_close", key: this.key });
+  }
+}
+
 export const pinWrap = (payloadB64: string, pin: string) =>
   op<{ blob: PinWrappedKey }>({ op: "pin_wrap", payload_b64: payloadB64, pin }).blob;
 
@@ -209,6 +243,21 @@ export class VaultSession {
 
   revision(itemId: string) {
     return this.op<{ revision: number; tombstoned: boolean }>({ op: "session_revision", item_id: itemId });
+  }
+
+  /** `item` with its previous password recorded in password_history when the password changed. */
+  prepareSave(item: VaultItem, now: string) {
+    return this.op<{ item: VaultItem }>({ op: "session_prepare_save", item, now }).item;
+  }
+
+  /** After a 409 and a pull: push this item (maybe a conflict copy under a new id) or the delete again, or stop. */
+  rebase(itemId: string, item: VaultItem | null, now: string) {
+    return this.op<{ action: "retry"; item: VaultItem | null } | { action: "done"; item?: undefined }>({
+      op: "session_rebase",
+      item_id: itemId,
+      item,
+      now,
+    });
   }
 
   /** Weak (< 12 characters), reused and no-2FA logins. */

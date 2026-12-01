@@ -241,7 +241,7 @@ interface ItemPage {
 }
 /** About two screens of rows: drawn before anything else so the list is usable at once. */
 const FIRST_PAGE = 24;
-const NEXT_PAGE = 250;
+const NEXT_PAGE = 60;
 const queryItems = (offset: number, limit: number) =>
   sendBg<ItemPage>({
     type: "QUERY_ITEMS",
@@ -295,7 +295,7 @@ async function refreshItems(first?: Promise<ItemPage>) {
     offset += next.results.length;
     if (offset < res.total && next.results.length) more.observe(sentinel);
     else sentinel.remove();
-  }, { rootMargin: "600px" });
+  }, { rootMargin: "300px" });
   more.observe(sentinel);
 }
 

@@ -290,3 +290,62 @@ impl VaultSession {
         out
     }
 }
+
+/// What to do with a queued edit after the server answered 409 and the latest state was pulled.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Rebase {
+    /// Push again: this item (the same id, or a conflict copy under a new id), or the delete.
+    Retry { item: Option<VaultItem> },
+    /// Nothing left to push: the server already deleted the item.
+    Done,
+}
+
+impl VaultSession {
+    /// Before saving `item`: when its password changed, record the previous one at the front of
+    /// `password_history` (kept to 20). The item's own history wins over the stored one.
+    pub fn prepare_save(&self, mut item: VaultItem, now_iso: &str) -> VaultItem {
+        let Some(existing) = self.get(&item.id) else { return item };
+        let Some(prev) = existing.password.as_deref().filter(|p| !p.is_empty()) else { return item };
+        if Some(prev) == item.password.as_deref() {
+            return item;
+        }
+        let mut history = if item.password_history.is_empty() { existing.password_history.clone() } else { item.password_history.clone() };
+        if history.first().map(|h| h.password.as_str()) != Some(prev) {
+            history.insert(0, crate::model::PasswordHistoryEntry { password: prev.to_string(), changed_at: now_iso.to_string() });
+            history.truncate(20);
+        }
+        item.password_history = history;
+        item
+    }
+
+    /// After a 409 on a queued edit (and a pull of the latest server state): a delete the server
+    /// already made is done; an edit to an item the server deleted becomes a conflict copy under
+    /// a new id (never resurrecting the old one); otherwise retry, keeping the server's diverging
+    /// password in the edit's history.
+    pub fn rebase_after_conflict(&self, item_id: &str, item: Option<VaultItem>, now_iso: &str) -> Rebase {
+        let Some(mut item) = item else {
+            return if self.is_tombstoned(item_id) { Rebase::Done } else { Rebase::Retry { item: None } };
+        };
+        if self.is_tombstoned(item_id) {
+            item.id = uuid::Uuid::new_v4().to_string();
+            if !item.title.ends_with(" (Conflict Copy)") {
+                item.title.push_str(" (Conflict Copy)");
+            }
+            return Rebase::Retry { item: Some(item) };
+        }
+        if let Some(server) = self.server_item(item_id) {
+            if let Some(pw) = server.password.as_deref().filter(|p| !p.is_empty()) {
+                if Some(pw) != item.password.as_deref() {
+                    let mut history = if item.password_history.is_empty() { server.password_history.clone() } else { item.password_history.clone() };
+                    if !history.iter().any(|h| h.password == pw) {
+                        history.insert(0, crate::model::PasswordHistoryEntry { password: pw.to_string(), changed_at: now_iso.to_string() });
+                    }
+                    history.truncate(20);
+                    item.password_history = history;
+                }
+            }
+        }
+        Rebase::Retry { item: Some(item) }
+    }
+}

@@ -36,11 +36,19 @@ and no rule ever matches:
   `http://`, or a page on loopback, a private LAN (`10/8`, `172.16/12`, `192.168/16`,
   `100.64/10`) or a `.local`, `.lan` or `.home.arpa` host. This holds for every mode,
   `regex` and `exact` included.
-- **through userinfo, trailing dots or case.** `https://bank.com@evil.net/` is `evil.net`;
-  `Bank.COM.` is `bank.com`.
+- **through userinfo, trailing dots, case or `www.`.** `https://bank.com@evil.net/` is
+  `evil.net`; `Bank.COM.` is `bank.com`. One leading `www.` is ignored only where it is a label
+  inside a site (`www.github.com` is `github.com`). Under a public suffix, `www` is the
+  registrable label itself, so `www.github.io` and `www.co.uk` are their own sites, never
+  `github.io` or `co.uk`.
 
 `core/src/spec.rs` states the same invariant as executable properties (`check_rule`,
-`check_item`).
+`check_item`). The spec takes only input acceptance (is this a web page?) from the code under
+test. It derives hosts itself (URL parsing, ASCII, lower case, no `www.` handling), computes
+registrable domains with `psl` directly, and computes the expected answer for every rule mode
+except `regex`, which remains the user's own pattern. Every case is also run through the
+session's site index (the path the extension and iOS actually use), which must agree with the
+stateless matcher.
 
 ## The proof
 
@@ -48,13 +56,14 @@ and no rule ever matches:
 | --- | ---: | --- |
 | Property test over generated (login, page, never-fill) cases (`core/tests/autofill_invariant.rs`) | 500,000 (release run); 50,000 in every `check.sh` | 0 violations |
 | cargo-fuzz `autofill` target, same properties (`fuzz/`) | 12,000,000 executions (8 × 1.5M, libFuzzer) + 1,000,000 under AddressSanitizer | 0 crashes, 0 violations |
-| Every Public Suffix List entry: a login under it is never offered on a sibling registrable domain, and is offered on its own host | 10,512 entries (PSL 2026-11-29) | 0 violations |
-| Regression vectors, replayed on native Rust, WebAssembly and Swift/UniFFI (`test-vectors/autofill-regressions.jsonl`) | 27 | pass on all three |
+| Every Public Suffix List entry: a login under it is never offered on a sibling registrable domain or on `www.<suffix>`, and is offered on its own host | 10,512 entries (PSL 2026-11-29) | 0 violations |
+| Regression vectors, replayed on native Rust, WebAssembly and Swift/UniFFI (`test-vectors/autofill-regressions.jsonl`) | 34 | pass on all three |
 | Browser gauntlet, inline menu: look-alike, typosquat, private-suffix sibling, IDN homograph, http downgrade, iframes, bad passkey RP IDs | S83–S96 | refused |
 | Browser gauntlet, every other entrypoint: the popup's site list and the popup's Fill button for every saved login, on six attacker pages, with a positive control | S99 | refused (mutation-tested: forcing the bypass makes S99 fail) |
 
 The generator draws hosts from all 31,528 hosts of `test-vectors/psl-v1.tsv`, then mutates
 them into subdomains, siblings under the same suffix, Cyrillic homoglyphs, upper case,
+stacked `www.` prefixes,
 trailing dots, unrelated hosts, IPv4 spellings (`127.1`, `0x7f000001`, `2130706433`), IPv6
 (`[::1]`, `[0:0:0:0:0:0:0:1]`), `localhost`, and userinfo in both directions. Scheme, port and
 path are chosen independently.
@@ -64,6 +73,7 @@ path are chosen independently.
 | What | Where it came from | Fix | Vectors |
 | --- | --- | --- | --- |
 | A `regex` rule filled a plain-`http://` page, e.g. the Bitwarden-style `^https?://bank\.example\.com/`, or an unanchored `x.com` on `http://money.x.com/login`. All three pre-collapse implementations (Rust, TypeScript, Swift) did this. | property test, first run | The downgrade check moved to the top of `match_uri_rule`, so it applies to every mode; rules also never match non-web pages (`javascript:`, `data:`). | 8 vectors; corpus lines 4950 and 5015 superseded (`corpus-v1.superseded.json`) |
+| `www.` stripping crossed a public-suffix boundary. A login for `github.io` or `co.uk` was offered on `www.github.io` / `www.co.uk`, and on `www.www.github.io`, because `site_group_key` normalized an already-normalized host a second time. Every pre-collapse implementation normalized `www.co.uk` to `co.uk`. | review round 1 (both reviewers). The first spec reused `normalize_host` for its hosts and so could not see it; the spec now derives hosts independently and the generator stacks `www.` | `www.` is stripped only when the registrable domain stays the same; registrable domains are computed once from the normalized host | 7 vectors; 15 corpus lines superseded |
 
 ## Only one code path decides
 

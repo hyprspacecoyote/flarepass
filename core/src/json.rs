@@ -33,11 +33,10 @@ fn replace_lone_surrogates(src: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         match hex4(&src[i + 2..]) {
-            Some(hi @ 0xD800..=0xDBFF)
+            Some(0xD800..=0xDBFF)
                 if src.get(i + 6..i + 8) == Some(b"\\u")
                     && hex4(&src[i + 8..]).is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo)) =>
             {
-                let _ = hi;
                 out.extend_from_slice(&src[i..i + 12]);
                 i += 12;
             }

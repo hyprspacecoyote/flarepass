@@ -26,6 +26,7 @@ public struct AuthSessionResponse: Codable, Equatable, Sendable {
 public enum WorkerSyncError: Error {
     case invalidServerUrl
     case httpStatus(Int)
+    case syncRollback
 }
 
 /// Async URLSession sync client for Cloudflare Workers + D1 (`*.workers.dev` or custom domain).
@@ -60,8 +61,13 @@ public final class WorkerSyncClient: Sendable {
         guard let http = res as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw WorkerSyncError.httpStatus((res as? HTTPURLResponse)?.statusCode ?? 0)
         }
-        // Rollback, revision and tombstone checks happen when the pull is applied (UnlockedVault.applyPull).
-        return try Core.decoder.decode(SyncPullResponse.self, from: data)
+        let pull = try Core.decoder.decode(SyncPullResponse.self, from: data)
+        // Cheap guard for callers that cache the pull directly; UnlockedVault.applyPull also checks
+        // revisions and tombstones.
+        if pull.latestSyncSeq < since {
+            throw WorkerSyncError.syncRollback
+        }
+        return pull
     }
 
     /// Saves encrypted items to the App Group cache so the AutoFill extension reads them instantly.

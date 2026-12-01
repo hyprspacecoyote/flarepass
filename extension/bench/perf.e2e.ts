@@ -168,26 +168,28 @@ test("10,000-item vault: unlock, popup open, search", async () => {
   // (c) Search keystrokes in the open popup.
   const popup = context.pages().at(-1)!;
   const keystrokes: number[] = [];
-  for (const q of ["l", "lo", "log", "logi", "login", "login 7", "login 77", "login 777", "github", "s19", "zzz", ""]) {
-    for (let i = 0; i < 3; i++) {
-      keystrokes.push(
-        await popup.evaluate(
-          (query) =>
-            new Promise<number>((done) => {
-              const input = document.querySelector<HTMLInputElement>("#input-search")!;
-              const list = document.querySelector("#list-all")!;
-              const t0 = performance.now();
-              new MutationObserver((_, obs) => {
-                obs.disconnect();
-                done(performance.now() - t0);
-              }).observe(list, { childList: true });
-              input.value = query;
-              input.dispatchEvent(new Event("input"));
-            }),
-          q,
-        ),
-      );
-    }
+  // Each query is typed once, as a person types (growing prefixes, then clearing), so no
+  // keystroke is served from a previous identical query.
+  const typed = ["l", "lo", "log", "logi", "login", "login ", "login 7", "login 77", "login 777", "", "g", "gi", "git", "gith", "githu", "github",
+    "", "s", "s1", "s19", "s199", "", "u", "us", "use", "user", "user4", "user42", "", "z", "zz", "zzz", "", "n", "ne", "net", "netf", "netfl"];
+  for (const q of typed) {
+    keystrokes.push(
+      await popup.evaluate(
+        (query) =>
+          new Promise<number>((done) => {
+            const input = document.querySelector<HTMLInputElement>("#input-search")!;
+            const list = document.querySelector("#list-all")!;
+            const t0 = performance.now();
+            new MutationObserver((_, obs) => {
+              obs.disconnect();
+              done(performance.now() - t0);
+            }).observe(list, { childList: true });
+            input.value = query;
+            input.dispatchEvent(new Event("input"));
+          }),
+        q,
+      ),
+    );
   }
   results.c_search_keystroke_ms = median(keystrokes);
 
@@ -195,12 +197,13 @@ test("10,000-item vault: unlock, popup open, search", async () => {
   const probes: Array<[string, Record<string, unknown>]> = [
     ["status", { type: "STATUS" }],
     ["query_open", { type: "QUERY_ITEMS", url: "https://s7.github.com/login", query: "", offset: 0, limit: 60 }],
-    ["query_broad_keystroke", { type: "QUERY_ITEMS", url: "https://s7.github.com/login", query: "l", offset: 0, limit: 60 }],
-    ["query_narrow_keystroke", { type: "QUERY_ITEMS", url: "https://s7.github.com/login", query: "login 777", offset: 0, limit: 60 }],
+    ["query_broad_fresh", { type: "QUERY_ITEMS", url: "https://s7.github.com/login", query: "e", offset: 0, limit: 24 }],
+    ["query_broad_fresh2", { type: "QUERY_ITEMS", url: "https://s7.github.com/login", query: "o", offset: 0, limit: 24 }],
+    ["query_narrow_fresh", { type: "QUERY_ITEMS", url: "https://s7.github.com/login", query: "login 9999", offset: 0, limit: 24 }],
   ];
   for (const [name, msg] of probes) {
     const rt: number[] = [];
-    for (let i = 0; i < 7; i++) {
+    for (let i = 0; i < (name.includes("fresh") ? 1 : 7); i++) {
       rt.push(
         await popup.evaluate(async (m) => {
           const t0 = performance.now();
@@ -212,4 +215,5 @@ test("10,000-item vault: unlock, popup open, search", async () => {
     results[`roundtrip_${name}_ms`] = median(rt);
   }
   results.c_search_keystroke_p90_ms = p90(keystrokes);
+  results.c_search_keystroke_max_ms = Math.max(...keystrokes);
 });

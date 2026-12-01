@@ -171,6 +171,11 @@ function rankedList(query: string) {
   return lastList;
 }
 
+// Decrypted summaries must not outlive the unlocked vault.
+store.onReset = () => {
+  lastList = null;
+};
+
 /** Summaries are cached per item object: the store replaces an item's object whenever it changes. */
 const summaryCache = new WeakMap<VaultItem, ReturnType<typeof summarize>>();
 function summaryOf(item: VaultItem) {

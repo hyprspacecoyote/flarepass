@@ -24,12 +24,30 @@
 
 use url::Url;
 
-use crate::model::domain::{match_uri_rule, normalize_host, normalize_host_with_port, site_group_key};
+use crate::model::domain::{match_uri_rule, normalize_host};
 use crate::model::{UriMatchMode, UriRule, VaultItem};
 
-/// Host of an http(s) URL or bare host in ASCII form (what browsers compare), without `www.`.
-fn ascii_host(input: &str) -> Option<String> {
-    normalize_host(input)
+/// Whether the matcher accepts `input` as a web page at all (http(s) URL or bare host). Only
+/// input acceptance comes from the code under test; hosts and sites below are derived
+/// independently.
+fn is_web(input: &str) -> bool {
+    normalize_host(input).is_some()
+}
+
+/// Host as a browser shows it: parsed by the URL standard (bare hosts as https), ASCII
+/// (Punycode), lower case, trailing dots removed. No `www.` handling.
+fn raw_host(input: &str) -> Option<String> {
+    let t = input.trim();
+    let url = if t.contains("://") { Url::parse(t).ok()? } else { Url::parse(&format!("https://{t}")).ok()? };
+    let host = url.host_str()?.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn raw_port(input: &str) -> Option<u16> {
+    let t = input.trim();
+    let url = if t.contains("://") { Url::parse(t).ok()? } else { Url::parse(&format!("https://{t}")).ok()? };
+    url.port()
 }
 
 fn is_ip_or_localhost(host: &str) -> bool {
@@ -51,13 +69,25 @@ pub fn is_lan(host: &str) -> bool {
     }
 }
 
-/// Registrable domain by the PSL (ICANN + private), or the host itself for IPs / localhost /
-/// bare public suffixes. Computed straight from `psl`, independently of `site_group_key`.
+/// Registrable domain by the PSL (ICANN + private), straight from `psl` on the raw host; the
+/// host itself for IPs, `localhost` and bare public suffixes.
 fn registrable(host: &str) -> String {
     if is_ip_or_localhost(host) {
         return host.to_string();
     }
     psl::domain_str(host).unwrap_or(host).to_string()
+}
+
+/// Same host once each side drops at most one leading `www.` label, and only where that label
+/// is not itself the registrable domain (`www.github.io`, `www.co.uk` keep theirs).
+fn same_host(a: &str, b: &str) -> bool {
+    let strip = |h: &str| -> String {
+        match h.strip_prefix("www.") {
+            Some(rest) if registrable(h) != h => rest.to_string(),
+            _ => h.to_string(),
+        }
+    };
+    strip(a) == strip(b)
 }
 
 fn web_scheme(url: &str) -> Option<String> {
@@ -67,65 +97,65 @@ fn web_scheme(url: &str) -> Option<String> {
     (s == "http" || s == "https").then_some(s)
 }
 
+fn downgrade_ok(rule_raw: &str, target: &str, target_host: &str) -> bool {
+    web_scheme(target).as_deref() != Some("http") || is_lan(target_host) || rule_raw.to_ascii_lowercase().starts_with("http://")
+}
+
+/// What the invariant says this rule should do on this page, computed without the matcher.
+/// `None` for `regex` rules, which are the user's own pattern (only the clauses checked in
+/// `check_rule` bind them).
+fn expected(rule: &UriRule, target: &str) -> Option<bool> {
+    let raw = rule.uri.trim();
+    let th = raw_host(target);
+    let web = is_web(target) && th.is_some();
+    let th = th.unwrap_or_default();
+    let base = web && !raw.is_empty() && downgrade_ok(raw, target, &th);
+    Some(match rule.match_mode {
+        UriMatchMode::Never => false,
+        UriMatchMode::Regex => return None,
+        UriMatchMode::Exact => base && target.trim().trim_end_matches('/') == raw.trim_end_matches('/'),
+        UriMatchMode::StartsWith => {
+            base && match (Url::parse(raw), Url::parse(target.trim())) {
+                (Ok(r), Ok(t)) => {
+                    matches!(r.scheme(), "http" | "https")
+                        && matches!(t.scheme(), "http" | "https")
+                        && r.origin() == t.origin()
+                        && t.as_str().starts_with(r.as_str().trim_end_matches('/'))
+                }
+                _ => false,
+            }
+        }
+        UriMatchMode::Host => {
+            base && is_web(raw) && raw_host(raw).is_some_and(|rh| same_host(&rh, &th) && raw_port(raw) == raw_port(target))
+        }
+        UriMatchMode::BaseDomain => {
+            base && is_web(raw)
+                && raw_host(raw).is_some_and(|rh| {
+                    same_host(&rh, &th) || (!is_ip_or_localhost(&rh) && !is_ip_or_localhost(&th) && registrable(&rh) == registrable(&th))
+                })
+        }
+    })
+}
+
 /// Checks one rule against one page. `None` = no clause of the invariant is violated.
 pub fn check_rule(rule: &UriRule, target: &str) -> Option<String> {
-    let tier = match_uri_rule(rule, target).unwrap_or(0);
-    let matched = tier > 0;
+    let matched = match_uri_rule(rule, target).is_some();
     let raw = rule.uri.trim();
-    let target_host = ascii_host(target);
-
-    if rule.match_mode == UriMatchMode::Never && matched {
-        return Some("never rule matched".into());
+    if let Some(want) = expected(rule, target) {
+        if matched != want {
+            return Some(format!("{:?} rule {raw:?} on {target:?}: matcher {matched}, invariant {want}", rule.match_mode));
+        }
     }
     if matched {
-        // Only web pages can match at all.
-        let Some(th) = target_host.as_deref() else {
+        // Clauses that bind every mode, regex included.
+        let Some(th) = raw_host(target).filter(|_| is_web(target)) else {
             return Some("matched a non-web page".into());
         };
-        // No scheme downgrade, whatever the mode.
-        if web_scheme(target).as_deref() == Some("http") && !is_lan(th) && !raw.to_ascii_lowercase().starts_with("http://") {
+        if !downgrade_ok(raw, target, &th) {
             return Some(format!("http downgrade: rule {raw:?} matched {target:?}"));
         }
-        match rule.match_mode {
-            UriMatchMode::BaseDomain => {
-                let rh = ascii_host(raw)?;
-                if rh != th && registrable(&rh) != registrable(th) {
-                    return Some(format!("PSL boundary: {rh} ({}) vs {th} ({})", registrable(&rh), registrable(th)));
-                }
-                if is_ip_or_localhost(&rh) != is_ip_or_localhost(th) || (is_ip_or_localhost(th) && rh != *th) {
-                    return Some(format!("IP/hostname crossed: {rh} vs {th}"));
-                }
-            }
-            UriMatchMode::Host => {
-                if normalize_host_with_port(raw) != normalize_host_with_port(target) {
-                    return Some(format!("host+port differ: {raw:?} vs {target:?}"));
-                }
-            }
-            UriMatchMode::StartsWith => {
-                let (Ok(r), Ok(t)) = (Url::parse(raw), Url::parse(target.trim())) else {
-                    return Some("starts_with matched an unparsable URL".into());
-                };
-                if r.origin() != t.origin() {
-                    return Some(format!("origin differs: {raw:?} vs {target:?}"));
-                }
-            }
-            // `exact` is string equality (checked below), which implies the same origin.
-            UriMatchMode::Exact => {}
-            UriMatchMode::Regex | UriMatchMode::Never => {}
-        }
-        if rule.match_mode == UriMatchMode::Exact && target.trim().trim_end_matches('/') != raw.trim_end_matches('/') {
-            return Some("exact matched a different URL".into());
-        }
-    } else if matches!(rule.match_mode, UriMatchMode::BaseDomain | UriMatchMode::Host) {
-        // Completeness: the identical host (and port, for `host`) on https always matches.
-        if let (Some(rh), Some(th)) = (ascii_host(raw), target_host.as_deref()) {
-            let same = match rule.match_mode {
-                UriMatchMode::Host => normalize_host_with_port(raw) == normalize_host_with_port(target),
-                _ => rh == *th,
-            };
-            if same && web_scheme(target).as_deref() == Some("https") && !raw.contains('@') {
-                return Some(format!("missed identical host: {raw:?} on {target:?}"));
-            }
+        if rule.match_mode == UriMatchMode::Never {
+            return Some("never rule matched".into());
         }
     }
     None
@@ -145,26 +175,31 @@ pub fn check_item(item: &VaultItem, target: &str, never_fill: &[String]) -> Opti
             return Some(v);
         }
     }
-    let any_rule = rules.iter().any(|r| match_uri_rule(r, target).is_some());
+    let any_rule = rules.iter().any(|r| expected(r, target).unwrap_or_else(|| match_uri_rule(r, target).is_some()));
     let blocked = crate::model::domain::is_never_fill_url(target, never_fill);
-    if let Some(th) = ascii_host(target) {
+    if let Some(th) = raw_host(target).filter(|_| is_web(target)) {
         for nf in never_fill {
-            if let Some(nh) = ascii_host(nf) {
-                let has_port = normalize_host_with_port(nf).is_some_and(|hp| hp != nh);
+            if let Some(nh) = raw_host(nf).filter(|_| is_web(nf)) {
+                // The entry's own host and everything under it must be blocked (the matcher may
+                // block more, e.g. the bare site for a `www.` entry).
+                let has_port = raw_port(nf).is_some();
                 if !has_port && (th == nh || th.ends_with(&format!(".{nh}"))) && !blocked {
                     return Some(format!("never-fill {nf:?} did not block {target:?}"));
                 }
             }
         }
     }
-    let want = any_rule && !blocked && !item.is_trashed() && ascii_host(target).is_some();
+    let want = any_rule && !blocked && !item.is_trashed() && is_web(target);
     if offered != want {
-        return Some(format!(
-            "offered={offered} but rules={any_rule} blocked={blocked} trashed={} for {target:?}",
-            item.is_trashed()
-        ));
+        return Some(format!("offered={offered} but rules={any_rule} blocked={blocked} trashed={} for {target:?}", item.is_trashed()));
     }
-    let _ = site_group_key; // the spec deliberately recomputes groups from `psl` (see `registrable`)
+    // The extension and iOS match through the session's site index: it must agree exactly.
+    let mut session = crate::session::VaultSession::new([0; 32]);
+    session.stage(&item.id, Some(item.clone()));
+    let via_index = !session.match_url(target, never_fill).is_empty();
+    if via_index != offered {
+        return Some(format!("site index disagrees: indexed={via_index} stateless={offered} for {target:?}"));
+    }
     None
 }
 
@@ -239,7 +274,8 @@ fn mutate_host(c: &mut Choices, base: &str, pool: &[&str]) -> String {
             }
             s
         }
-        5 => base.to_ascii_uppercase(),
+        5 if c.chance(50) => base.to_ascii_uppercase(),
+        5 => format!("{}{base}", c.pick(&["www.", "www.www.", "WWW."])),
         6 => format!("{base}{}", c.pick(&[".", "..", ""])),
         7 => format!("{base}.{}", c.pick(&["evil.net", "attacker.example", "co.uk", "github.io"])),
         8 => c.pick(&["127.0.0.1", "0x7f000001", "2130706433", "127.1", "192.168.1.50", "8.8.8.8", "[::1]", "[0:0:0:0:0:0:0:1]", "localhost"]).to_string(),

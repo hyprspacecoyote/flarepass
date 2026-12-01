@@ -77,5 +77,9 @@ record.
 
 `corpus-v1.superseded.json` replaces the expectation of individual corpus lines where the
 pre-collapse behaviour was a bug, with the reason. Each is also a vector in
-`autofill-regressions.jsonl`. Today: 2 lines, both the Phase 2 counterexample in which a
-`regex` rule filled a plain-`http://` page (every pre-collapse runtime did).
+`autofill-regressions.jsonl`. Today: 17 lines.
+- 2 are the Phase 2 counterexample in which a `regex` rule filled a plain-`http://` page.
+- 15 come from review round 1: every pre-collapse runtime normalized `www.co.uk` to `co.uk`, a
+  different registrable domain (so a login for one was offered on the other).
+
+Every pre-collapse runtime had both bugs.

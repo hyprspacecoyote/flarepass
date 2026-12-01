@@ -14,16 +14,29 @@ BENCH_EXT_DIR=<other>/extension/dist/chrome npm run bench:run   # any other buil
 | --- | --- |
 | **(a)** popup opened → item list usable | a fresh popup document (what a toolbar click creates), from navigation start to the first rows of the list being drawn; service worker running and vault unlocked; 300 ms between opens |
 | **(b)** master password → unlocked, without Argon2id | from the login request reaching the server (it is sent right after the KDF) to the popup's unlock reply; local cache warm, nothing new on the server |
-| **(c)** search keystroke → results | from the input event to the list being replaced, over 12 queries × 3 |
+| **(c)** search keystroke → results | from the input event to the list being replaced, over 38 keystrokes typed once each (growing prefixes, clearing, and queries with no results), so no keystroke repeats an earlier query |
 
 ## Results (median, MacBook Air M5, Chromium headless)
 
 | | 73b505f | this branch | target | |
 | --- | ---: | ---: | ---: | --- |
-| (a) popup → list | 86 ms (p90 91) | **24.5 ms** (p90 26) | < 50 ms | 3.5× |
-| (b) unlock, excluding Argon2id | 167 ms (p90 172) | **124 ms** (p90 125) | < 300 ms | 1.35× |
-| (c) search keystroke | 57 ms (p90 66) | **2.8 ms** (p90 15) | < 16 ms | 20× |
+| (a) popup → list | 87 ms (p90 91) | **24 ms** (p90 27–67 over runs) | < 50 ms | 3.6× |
+| (b) unlock, excluding Argon2id | 167 ms (p90 168) | **121 ms** (p90 127) | < 300 ms | 1.4× |
+| (c) search keystroke | 58 ms (p90 64, max 85) | **11.6 ms** (p90 17.7, max 26.5) | < 16 ms | 5× |
 | before the login request: Argon2id (64 MiB, 3 passes, 1 lane) + HKDF | 101 ms (hash-wasm) | 79 ms (Rust in WebAssembly) | params unchanged | |
+
+**Where a keystroke's time goes.** (c) meets the target at the median but not at p90. A query
+that matches most of the vault (one letter, say) costs about 9 ms in the service worker:
+ranking 10,000 items in Rust (2–2.5 ms, including moving the id list out of WebAssembly),
+mapping the ids to cached summaries and counting folders (about 2 ms), and the message to the
+popup and back. Drawing the first rows takes about 5 ms more. A narrow query costs 2.6 ms
+round trip. The p90 and max are the broad queries; going further means computing folder
+counts and paging inside Rust, so only one page of ids leaves WebAssembly.
+
+The first version of this bench typed each query three times in a row. On this branch two of
+those three are served from the per-query memo, which flattered (c): the reported 2.8 ms was
+really 12 ms for a fresh query. Review round 1 caught it, and the numbers above use the fixed
+method.
 
 Phase 1 alone (Rust core, same popup) made (a) and (c) slower: 174 ms vs 142 ms and 88 ms vs
 57 ms, timed before the bench paused between popup opens. Each

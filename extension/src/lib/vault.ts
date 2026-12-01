@@ -4,16 +4,12 @@ import {
   base64ToBytes,
   bytesToBase64,
   defaultKdf,
-  deriveMasterKey,
   ENVELOPE_VERSION,
-  newVaultKey,
+  MasterKey,
   normalizeServerOrigin,
   pinUnwrap,
   pinWrap,
   VaultSession,
-  splitMasterKey,
-  unlockFromMaster,
-  wrapVaultKey,
   type Changes,
 } from "./core.js";
 import type {
@@ -25,6 +21,7 @@ import type {
   SyncPullResponse,
   VaultItem,
   VaultMetadata,
+  WrappedVaultKey,
 } from "./types.js";
 
 const LEGACY_LOCAL_KEY = "vw_local_cache_v1";
@@ -127,6 +124,8 @@ export class ExtensionVaultStore {
 
   /** Bumped whenever the visible items change, so callers can memoize views of them. */
   version = 0;
+  /** Called on lock and on every unlock, so callers can drop anything derived from decrypted items. */
+  onReset: (() => void) | null = null;
 
   private mirror(changes: Changes): void {
     if (changes.removed.length || changes.upserted.length) this.version++;
@@ -141,6 +140,7 @@ export class ExtensionVaultStore {
 
   private resetUnlocked(): void {
     this.version++;
+    this.onReset?.();
     this.vault?.close();
     this.vault = null;
     this.vaultKeyB64 = null;
@@ -238,10 +238,10 @@ export class ExtensionVaultStore {
         await this.lock();
         return;
       }
-      this.vaultKeyB64 = s.vaultKeyB64;
+      this.adoptVaultKey(s.vaultKeyB64);
       this.token = s.token;
       this.unlockedAt = s.unlockedAt;
-      await this.rebuildDecryptedIndex();
+      await this.overlayPendingOps();
     }
   }
 
@@ -318,8 +318,14 @@ export class ExtensionVaultStore {
     if (masterPassword.length < 12) throw new Error("Master password must be at least 12 characters.");
 
     const kdf = defaultKdf();
-    const { auth_key_b64, wrap_key_b64 } = splitMasterKey(deriveMasterKey(masterPassword, kdf));
-    const { vault_key_b64, wrapped: wrappedVaultKey } = newVaultKey(wrap_key_b64);
+    const master = new MasterKey(masterPassword, kdf);
+    let created: { vault_key_b64: string; wrapped: WrappedVaultKey };
+    try {
+      created = master.newVault();
+    } finally {
+      master.close();
+    }
+    const { vault_key_b64, wrapped: wrappedVaultKey } = created;
 
     const api = new WorkerApiClient(serverOrigin);
     const res = await api.initVault({
@@ -327,7 +333,7 @@ export class ExtensionVaultStore {
       version: ENVELOPE_VERSION,
       kdf,
       wrapped_vault_key: wrappedVaultKey,
-      auth_key_b64,
+      auth_key_b64: master.authKeyB64,
       device_label: deviceLabel(),
     });
 
@@ -340,9 +346,7 @@ export class ExtensionVaultStore {
       metadata: res.metadata,
       lastSyncSeq: res.metadata.latest_sync_seq,
     };
-    this.resetUnlocked();
-    this.vault = new VaultSession(vault_key_b64);
-    this.vaultKeyB64 = vault_key_b64;
+    this.adoptVaultKey(vault_key_b64);
     this.token = res.token;
     this.unlockedAt = Date.now();
     await this.persistMeta();
@@ -380,60 +384,63 @@ export class ExtensionVaultStore {
     const localSince = switchingServer ? 0 : this.cache.lastSyncSeq;
 
     let loginRes: Awaited<ReturnType<WorkerApiClient["login"]>> | null = null;
-    let masterKeyB64: string | null = null;
+    let master: MasterKey | null = null;
+    let vaultKeyB64: string;
+    try {
+      // Fast 1-roundtrip path: if pinnedKdf is cached for this server, skip GET /api/meta
+      // and piggyback delta sync (`since`) onto POST /api/login.
+      if (!switchingServer && this.cache.pinnedKdf) {
+        const candidate = new MasterKey(masterPassword, this.cache.pinnedKdf);
+        try {
+          const res = await api.login({
+            auth_key_b64: candidate.authKeyB64,
+            totp_code: totpCode,
+            device_label: deviceLabel(),
+            since: localSince,
+          });
+          assertNoKdfDowngrade(this.cache.pinnedKdf, res.metadata.kdf);
+          if (kdfEqual(this.cache.pinnedKdf, res.metadata.kdf)) {
+            master = candidate;
+            loginRes = res;
+          }
+        } catch {
+          // Fall through to standard /meta + /login flow (e.g., if server rotated KDF).
+        }
+        if (master !== candidate) candidate.close();
+      }
 
-    // Fast 1-roundtrip path: if pinnedKdf is cached for this server, skip GET /api/meta
-    // and piggyback delta sync (`since`) onto POST /api/login.
-    if (!switchingServer && this.cache.pinnedKdf) {
-      try {
-        const candidate = deriveMasterKey(masterPassword, this.cache.pinnedKdf);
-        const res = await api.login({
-          auth_key_b64: splitMasterKey(candidate).auth_key_b64,
+      if (!loginRes || !master) {
+        const metaPublic = await api.getMeta();
+        if (!metaPublic.initialized || !metaPublic.kdf) {
+          throw new Error("Vault is not initialized on this server yet.");
+        }
+        if (!switchingServer && this.cache.pinnedKdf) {
+          assertNoKdfDowngrade(this.cache.pinnedKdf, metaPublic.kdf);
+        }
+
+        master = new MasterKey(masterPassword, metaPublic.kdf);
+        loginRes = await api.login({
+          auth_key_b64: master.authKeyB64,
           totp_code: totpCode,
           device_label: deviceLabel(),
           since: localSince,
         });
-        assertNoKdfDowngrade(this.cache.pinnedKdf, res.metadata.kdf);
-        if (kdfEqual(this.cache.pinnedKdf, res.metadata.kdf)) {
-          masterKeyB64 = candidate;
-          loginRes = res;
+
+        if (!kdfEqual(metaPublic.kdf, loginRes.metadata.kdf)) {
+          throw new Error("Server returned mismatched KDF parameters between /meta and /login");
         }
-      } catch {
-        // Fall through to standard /meta + /login flow (e.g., if server rotated KDF).
       }
+      vaultKeyB64 = master.unwrap(loginRes.metadata.wrapped_vault_key);
+    } finally {
+      master?.close();
     }
-
-    if (!loginRes || !masterKeyB64) {
-      const metaPublic = await api.getMeta();
-      if (!metaPublic.initialized || !metaPublic.kdf) {
-        throw new Error("Vault is not initialized on this server yet.");
-      }
-      if (!switchingServer && this.cache.pinnedKdf) {
-        assertNoKdfDowngrade(this.cache.pinnedKdf, metaPublic.kdf);
-      }
-
-      masterKeyB64 = deriveMasterKey(masterPassword, metaPublic.kdf);
-      loginRes = await api.login({
-        auth_key_b64: splitMasterKey(masterKeyB64).auth_key_b64,
-        totp_code: totpCode,
-        device_label: deviceLabel(),
-        since: localSince,
-      });
-
-      if (!kdfEqual(metaPublic.kdf, loginRes.metadata.kdf)) {
-        throw new Error("Server returned mismatched KDF parameters between /meta and /login");
-      }
-    }
-
-    const unlocked = unlockFromMaster(masterKeyB64, loginRes.metadata.wrapped_vault_key);
 
     if (switchingServer) {
       await this.clearPersistedItems();
       this.cache = { ...EMPTY_CACHE, lockTimeoutMinutes: this.cache.lockTimeoutMinutes };
     }
 
-    this.resetUnlocked();
-    this.vaultKeyB64 = unlocked.vault_key_b64;
+    this.adoptVaultKey(vaultKeyB64);
     this.token = loginRes.token;
     this.unlockedAt = Date.now();
     this.cache.serverOrigin = serverOrigin;
@@ -443,7 +450,7 @@ export class ExtensionVaultStore {
     await this.persistSession();
     await this.retirePreviousSession();
 
-    await this.rebuildDecryptedIndex();
+    await this.overlayPendingOps();
     if (loginRes.sync) {
       await this.applyPull(loginRes.sync);
     } else {
@@ -517,7 +524,8 @@ export class ExtensionVaultStore {
 
   /** Flushes encrypted offline mutations to the Worker, auto-resolving 409 conflicts. */
   async flushPendingOps(): Promise<number> {
-    if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token) return 0;
+    // Without an open session nothing can be read; never treat that as a corrupt entry.
+    if (!this.isUnlocked() || !this.vault || !this.cache.serverOrigin || !this.token) return 0;
     const queue = await this.withPendingOpsLock(() => this.loadEncryptedPendingOps());
     if (queue.length === 0) return 0;
 
@@ -532,6 +540,7 @@ export class ExtensionVaultStore {
       try {
         payload = this.openPendingOp(encOp);
       } catch {
+        if (!this.vault) break; // locked mid-flush: keep the queue as it is
         // Corrupt/unreadable entry — remove rather than wedging the queue forever.
         doneKeys.add(key);
         continue;
@@ -601,32 +610,17 @@ export class ExtensionVaultStore {
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 409 && attempt < 2) {
-          // Pull latest state, check if server tombstoned our item -> fork conflict copy, else retry at new revision.
+          // Pull the latest state, then let the core decide: done, conflict copy, or retry.
           const pull = await api.syncPull(this.cache.lastSyncSeq);
           await this.applyPull(pull);
-          const { tombstoned } = this.session.revision(itemId);
-          if (op.kind === "upsert" && tombstoned) {
-            this.mirror(this.session.unstage(itemId));
-            const copy: VaultItem = {
-              ...op.item,
-              id: crypto.randomUUID(),
-              title: op.item.title.endsWith(" (Conflict Copy)") ? op.item.title : `${op.item.title} (Conflict Copy)`,
-            };
-            op = { kind: "upsert", item: copy };
-          } else if (op.kind === "upsert") {
-            // Preserve the server's password in password_history if it diverged from our offline edit.
-            const serverItem = this.session.serverItem(itemId);
-            const serverPassword = serverItem?.password;
-            if (serverPassword && serverPassword !== (op.item.password ?? "")) {
-              const history = [...(op.item.password_history ?? serverItem?.password_history ?? [])];
-              if (!history.some((h) => h.password === serverPassword)) {
-                history.unshift({ password: serverPassword, changed_at: nowIso });
-              }
-              op = { kind: "upsert", item: { ...op.item, password_history: history.slice(0, 20) } };
-            }
-          } else if (op.kind === "delete" && tombstoned) {
+          const next = this.session.rebase(itemId, op.kind === "upsert" ? op.item : null, nowIso);
+          if (next.action === "done") {
             this.mirror(this.session.unstage(itemId));
             return; // Already deleted on server.
+          }
+          if (op.kind === "upsert" && next.item) {
+            if (next.item.id !== itemId) this.mirror(this.session.unstage(itemId)); // conflict copy
+            op = { kind: "upsert", item: next.item };
           }
           return tryPush(attempt + 1);
         }
@@ -642,20 +636,8 @@ export class ExtensionVaultStore {
     }
     const nowIso = new Date().toISOString();
 
-    // Automatically record previous password into password_history when password changes.
-    const existing = this.decryptedItems.get(item.id);
-    if (
-      existing?.password &&
-      existing.password.length > 0 &&
-      existing.password !== (item.password ?? "")
-    ) {
-      const history = [...(item.password_history ?? existing.password_history ?? [])];
-      if (history[0]?.password !== existing.password) {
-        history.unshift({ password: existing.password, changed_at: nowIso });
-        item.password_history = history.slice(0, 20);
-      }
-    }
-
+    // The core records the previous password in password_history when it changed.
+    item = this.session.prepareSave(item, nowIso);
     item.updated_at = nowIso;
     const api = new WorkerApiClient(this.cache.serverOrigin, this.token);
     try {
@@ -797,14 +779,13 @@ export class ExtensionVaultStore {
       await this.clearPersistedItems();
       this.cache = { ...EMPTY_CACHE, lockTimeoutMinutes: this.cache.lockTimeoutMinutes };
     }
-    this.resetUnlocked();
-    this.vaultKeyB64 = vaultKeyB64;
+    this.adoptVaultKey(vaultKeyB64);
     this.token = token;
     this.unlockedAt = Date.now();
     this.cache.serverOrigin = serverOrigin;
     await this.persistLocal();
     await this.persistSession();
-    await this.rebuildDecryptedIndex();
+    await this.overlayPendingOps();
     await this.sync();
   }
 
@@ -878,12 +859,11 @@ export class ExtensionVaultStore {
           throw new Error("Corrupt PIN payload");
         }
         await storage.set({ [PIN_KEY]: { ...rec, failedAttempts: 0 } });
-        this.resetUnlocked();
-        this.vaultKeyB64 = parsed.vaultKeyB64;
+        this.adoptVaultKey(parsed.vaultKeyB64);
         this.token = parsed.token;
         this.unlockedAt = Date.now();
         await this.persistSession();
-        await this.rebuildDecryptedIndex();
+        await this.overlayPendingOps();
         await this.sync().catch(() => {});
       } catch {
         if (nextFails >= MAX_PIN_ATTEMPTS) {
@@ -944,16 +924,22 @@ export class ExtensionVaultStore {
       throw new Error("Vault is locked");
     }
     if (newPassword.length < 12) throw new Error("New master password must be at least 12 characters");
-    const curAuth = splitMasterKey(deriveMasterKey(currentPassword, this.cache.pinnedKdf)).auth_key_b64;
+    const current = new MasterKey(currentPassword, this.cache.pinnedKdf);
+    current.close(); // only its auth key is needed
     const newKdf = defaultKdf();
-    const next = splitMasterKey(deriveMasterKey(newPassword, newKdf));
-    const wrapped = wrapVaultKey(next.wrap_key_b64, this.vaultKeyB64);
+    const next = new MasterKey(newPassword, newKdf);
+    let wrapped: WrappedVaultKey;
+    try {
+      wrapped = next.wrap(this.vaultKeyB64);
+    } finally {
+      next.close();
+    }
     await new WorkerApiClient(this.cache.serverOrigin, this.token).rotateMaster({
-      current_auth_key_b64: curAuth,
+      current_auth_key_b64: current.authKeyB64,
       totp_code: totpCode || undefined,
       new_kdf: newKdf,
       new_wrapped_vault_key: wrapped,
-      new_auth_key_b64: next.auth_key_b64,
+      new_auth_key_b64: next.authKeyB64,
     });
     this.cache.pinnedKdf = newKdf;
     if (this.cache.metadata) {
@@ -972,8 +958,10 @@ export class ExtensionVaultStore {
     if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token || !this.cache.pinnedKdf) {
       throw new Error("Vault is locked");
     }
+    const current = new MasterKey(currentPassword, this.cache.pinnedKdf);
+    current.close(); // only its auth key is needed
     const res = await new WorkerApiClient(this.cache.serverOrigin, this.token).updateTotp({
-      current_auth_key_b64: splitMasterKey(deriveMasterKey(currentPassword, this.cache.pinnedKdf)).auth_key_b64,
+      current_auth_key_b64: current.authKeyB64,
       totp_secret_b32: totpSecretB32,
       totp_code: totpCode || undefined,
       current_totp_code: currentTotpCode || undefined,
@@ -993,16 +981,22 @@ export class ExtensionVaultStore {
     });
   }
 
-  /** Opens the Rust session from the cached envelopes, then re-applies queued offline edits. */
-  private async rebuildDecryptedIndex(): Promise<void> {
-    this.decryptedItems.clear();
-    this.version++;
-    this.vault?.close();
-    this.vault = null;
-    if (!this.vaultKeyB64) return;
-    this.vault = new VaultSession(this.vaultKeyB64);
-    this.mirror(this.session.load(Object.values(this.cache.encryptedItems), this.cache.lastSyncSeq).changes);
+  /**
+   * Makes `vaultKeyB64` the unlocked key and opens its Rust session from the cached envelopes in
+   * the same synchronous step, so the store is never "unlocked" without a session (a sync in that
+   * window would find no key to read the offline queue with).
+   */
+  private adoptVaultKey(vaultKeyB64: string): void {
+    this.resetUnlocked();
+    this.vault = new VaultSession(vaultKeyB64);
+    this.vaultKeyB64 = vaultKeyB64;
+    this.mirror(this.vault.load(Object.values(this.cache.encryptedItems), this.cache.lastSyncSeq).changes);
+  }
+
+  /** Shows queued offline edits on top of the server state (they survive service-worker restarts). */
+  private async overlayPendingOps(): Promise<void> {
     for (const encOp of await this.loadEncryptedPendingOps()) {
+      if (!this.vault) return;
       try {
         const payload = this.openPendingOp(encOp);
         this.mirror(this.session.stage(encOp.itemId, payload.kind === "upsert" ? payload.item : null));
