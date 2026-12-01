@@ -4,15 +4,13 @@ import {
   bytesToBase64,
   callCore,
   defaultKdf,
-  deriveMasterKey,
   matchItemsForUrl,
   normalizeHost,
   parseOtpauthUri,
   randomBytes,
   VaultSession,
-  splitMasterKey,
   totpNow,
-  unlockFromMaster,
+  MasterKey,
 } from "./core.js";
 import type { EncryptedItem, KdfParams, VaultItem } from "./types.js";
 import { base64UrlToBytes, createPasskey, isValidRpIdForOrigin, signPasskeyAssertion } from "./webauthn.js";
@@ -34,15 +32,15 @@ const ITEM: VaultItem = {
 describe("extension core (WebAssembly) compatibility", () => {
   it("rejects a weak KDF, round-trips items and binds the deleted flag in AAD", () => {
     const weak: KdfParams = { ...defaultKdf(), memory_kib: 1024, iterations: 1 };
-    expect(() => deriveMasterKey("test-master", weak)).toThrow(/memory_kib/);
+    expect(() => new MasterKey("test-master", weak)).toThrow(/memory_kib/);
 
     const kdf = defaultKdf();
     expect(kdf.memory_kib).toBeGreaterThanOrEqual(65_536);
-    const master = deriveMasterKey("test-master-password", kdf);
-    const { wrap_key_b64 } = splitMasterKey(master);
-    const created = callCore<{ vault_key_b64: string; wrapped: never }>({ op: "new_vault_key", wrap_key_b64 });
-    expect(unlockFromMaster(master, created.wrapped).vault_key_b64).toBe(created.vault_key_b64);
-
+    const master = new MasterKey("test-master-password", kdf);
+    const created = master.newVault();
+    expect(master.unwrap(created.wrapped)).toBe(created.vault_key_b64);
+    master.close();
+    expect(() => master.unwrap(created.wrapped)).toThrow(/closed/);
     const vault_key_b64 = created.vault_key_b64;
     const { encrypted } = callCore<{ encrypted: EncryptedItem }>({
       op: "encrypt_item",
@@ -94,7 +92,11 @@ describe("extension core (WebAssembly) compatibility", () => {
 
   it("decrypts the shared vw-v1 cross-platform golden vector byte-for-byte", () => {
     const g = goldenVector;
-    const unlocked = unlockFromMaster(g.master_key_b64, g.wrapped_vault_key);
+    const unlocked = callCore<{ auth_key_b64: string; vault_key_b64: string }>({
+      op: "unlock_from_master",
+      master_key_b64: g.master_key_b64,
+      wrapped: g.wrapped_vault_key,
+    });
     expect(unlocked.auth_key_b64).toBe(g.expected_auth_key_b64);
     const dec = callCore<{ item: VaultItem }>({ op: "decrypt_entry", vault_key_b64: unlocked.vault_key_b64, encrypted: g.encrypted_item });
     expect(dec.item.title).toBe(g.expected_title);

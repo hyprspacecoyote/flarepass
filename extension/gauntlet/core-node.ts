@@ -1,7 +1,7 @@
 // The gauntlets seed and inspect vaults with the same Rust core the extension ships (WebAssembly).
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { bytesToBase64, callCore, deriveMasterKey, initCoreSync, newVaultKey, splitMasterKey } from "../src/lib/core.js";
+import { bytesToBase64, callCore, initCoreSync, MasterKey } from "../src/lib/core.js";
 import type { EncryptedItem, KdfParams, VaultItem, WrappedVaultKey } from "../src/lib/types.js";
 
 initCoreSync(readFileSync(resolve(import.meta.dirname, "../src/core-wasm/flarepass_wasm_bg.wasm")) as Uint8Array<ArrayBuffer>);
@@ -24,7 +24,8 @@ export function decryptEntry(vaultKey: Uint8Array, encrypted: EncryptedItem): { 
 
 /** A new vault for `password`: its auth key, raw vault key and the wrapped copy the server stores. */
 export function createVaultKeys(password: string, kdf: KdfParams): { authKeyB64: string; vaultKey: Uint8Array; wrappedVaultKey: WrappedVaultKey } {
-  const { auth_key_b64, wrap_key_b64 } = splitMasterKey(deriveMasterKey(password, kdf));
-  const { vault_key_b64, wrapped } = newVaultKey(wrap_key_b64);
-  return { authKeyB64: auth_key_b64, vaultKey: Uint8Array.from(atob(vault_key_b64), (c) => c.charCodeAt(0)), wrappedVaultKey: wrapped };
+  const master = new MasterKey(password, kdf);
+  const { vault_key_b64, wrapped } = master.newVault();
+  master.close();
+  return { authKeyB64: master.authKeyB64, vaultKey: Uint8Array.from(atob(vault_key_b64), (c) => c.charCodeAt(0)), wrappedVaultKey: wrapped };
 }

@@ -232,7 +232,7 @@ impl UnlockedKeys {
     /// This blob is strictly local-only (never synced to the Worker) and must be wiped after
     /// max failed attempts.
     pub fn wrap_for_local_pin(&self, pin: &str) -> Result<PinWrappedKey> {
-        if pin.trim().len() < 4 {
+        if crate::model::js_trim(pin).encode_utf16().count() < 4 {
             return Err(VaultError::Import("PIN must be at least 4 characters".into()));
         }
         let kdf = KdfParams::default_secure()?;
@@ -397,7 +397,7 @@ fn wrap_vault_key(wrap_key: &[u8; KEY_LEN], vault_key: &[u8; KEY_LEN]) -> Result
 
 /// Wraps arbitrary sensitive session bytes under a local quick-unlock PIN using Argon2id + AES-256-GCM.
 pub fn wrap_bytes_for_local_pin(plaintext: &[u8], pin: &str) -> Result<PinWrappedKey> {
-    if pin.trim().len() < 4 {
+    if crate::model::js_trim(pin).encode_utf16().count() < 4 {
         return Err(VaultError::Import("PIN must be at least 4 characters".into()));
     }
     let kdf = KdfParams::default_secure()?;

@@ -55,7 +55,7 @@ stateless matcher.
 | Check | Size | Result |
 | --- | ---: | --- |
 | Property test over generated (login, page, never-fill) cases (`core/tests/autofill_invariant.rs`) | 500,000 (release run); 50,000 in every `check.sh` | 0 violations |
-| cargo-fuzz `autofill` target, same properties (`fuzz/`) | 12,000,000 executions (8 × 1.5M, libFuzzer) + 1,000,000 under AddressSanitizer | 0 crashes, 0 violations |
+| cargo-fuzz `autofill` target, same properties (`fuzz/`) | 12,000,000 executions (8 × 1.5M, libFuzzer, no sanitizer) + 1,000,000 under AddressSanitizer | 0 crashes, 0 violations |
 | Every Public Suffix List entry: a login under it is never offered on a sibling registrable domain or on `www.<suffix>`, and is offered on its own host | 10,512 entries (PSL 2026-11-29) | 0 violations |
 | Regression vectors, replayed on native Rust, WebAssembly and Swift/UniFFI (`test-vectors/autofill-regressions.jsonl`) | 34 | pass on all three |
 | Browser gauntlet, inline menu: look-alike, typosquat, private-suffix sibling, IDN homograph, http downgrade, iframes, bad passkey RP IDs | S83–S96 | refused |
@@ -91,6 +91,12 @@ behaviour and the extension's source. QuickType suggestions never fill silently:
 
 ## Deliberate exceptions
 
+- **The extension is stricter on plain http.** Before anything else, it refuses to fill any
+  plain-`http://` page except `localhost`, `127/8`, `10/8`, `172.16/12`, `192.168/16` and
+  `100.64/10` (`isAllowedWebProtocol` in `background/index.ts`). So a login on
+  `http://nas.local` that the core would offer is still not filled by the extension. This
+  check only ever refuses, and predates this branch.
+
 - **"Fill anyway (this site doesn't match)"** in the toolbar popup fills a login the matcher
   did not offer. Only a click in the extension's own popup can trigger it (a trusted
   extension page; content scripts cannot send `FILL_ITEM`), and the content script still
@@ -99,3 +105,14 @@ behaviour and the extension's source. QuickType suggestions never fill silently:
   and on engines without IntersectionObserver v2 an extension-window confirmation.
 - **`regex` and `starts_with` rules** match what the user wrote. `starts_with` stays within one
   origin; a `regex` can name any site, but never a plain-http one.
+
+## Re-running the fuzzer
+
+```bash
+cd fuzz
+cargo +nightly fuzz build -s none autofill
+# 8 workers × 1.5M executions; -entropic=0 keeps libFuzzer's own bookkeeping small
+target/aarch64-apple-darwin/release/autofill -runs=1500000 -max_len=64 -entropic=0 -jobs=8 -workers=8
+# AddressSanitizer run (needs more memory than libFuzzer's 2 GB default when started from an empty corpus)
+cargo +nightly fuzz run autofill -- -runs=1000000 -max_len=64 -entropic=0 -rss_limit_mb=4096
+```

@@ -80,23 +80,10 @@ export function assertNoKdfDowngrade(pinned: KdfParams, incoming: KdfParams): vo
   op({ op: "kdf_no_downgrade", pinned, incoming });
 }
 
-/** Argon2id master key (base64). */
-export const deriveMasterKey = (password: string, kdf: KdfParams) =>
-  op<{ master_key_b64: string }>({ op: "derive_master_key", password, kdf }).master_key_b64;
 
-export const splitMasterKey = (masterKeyB64: string) =>
-  op<{ auth_key_b64: string; wrap_key_b64: string }>({ op: "split_master_key", master_key_b64: masterKeyB64 });
 
-/** A fresh random vault key wrapped under `wrapKeyB64` (verified to unwrap before it is returned). */
-export const newVaultKey = (wrapKeyB64: string) =>
-  op<{ vault_key_b64: string; wrapped: WrappedVaultKey }>({ op: "new_vault_key", wrap_key_b64: wrapKeyB64 });
 
-export const wrapVaultKey = (wrapKeyB64: string, vaultKeyB64: string) =>
-  op<{ wrapped: WrappedVaultKey }>({ op: "wrap_vault_key", wrap_key_b64: wrapKeyB64, vault_key_b64: vaultKeyB64 })
-    .wrapped;
 
-export const unlockFromMaster = (masterKeyB64: string, wrapped: WrappedVaultKey) =>
-  op<{ auth_key_b64: string; vault_key_b64: string }>({ op: "unlock_from_master", master_key_b64: masterKeyB64, wrapped });
 
 /**
  * A master key derived (Argon2id) inside the Rust core and kept there: only the auth key (sent to
@@ -241,23 +228,17 @@ export class VaultSession {
       .matches;
   }
 
-  revision(itemId: string) {
-    return this.op<{ revision: number; tombstoned: boolean }>({ op: "session_revision", item_id: itemId });
-  }
 
   /** `item` with its previous password recorded in password_history when the password changed. */
   prepareSave(item: VaultItem, now: string) {
     return this.op<{ item: VaultItem }>({ op: "session_prepare_save", item, now }).item;
   }
 
-  /** After a 409 and a pull: push this item (maybe a conflict copy under a new id) or the delete again, or stop. */
-  rebase(itemId: string, item: VaultItem | null, now: string) {
-    return this.op<{ action: "retry"; item: VaultItem | null } | { action: "done"; item?: undefined }>({
-      op: "session_rebase",
-      item_id: itemId,
-      item,
-      now,
-    });
+  /** After a 409 and a pull: what to push now (`SyncEngine::resolve_conflict`). Empty = nothing left to do. */
+  rebase(itemId: string, item: VaultItem | null, base: VaultItem | null, deletedAt: string) {
+    return this.op<{
+      pushes: Array<{ kind: "upsert"; item: VaultItem } | { kind: "delete"; item_id: string; deleted_at: string }>;
+    }>({ op: "session_rebase", item_id: itemId, item, base, deleted_at: deletedAt }).pushes;
   }
 
   /** Weak (< 12 characters), reused and no-2FA logins. */

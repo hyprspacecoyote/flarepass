@@ -157,6 +157,15 @@ pub fn check_rule(rule: &UriRule, target: &str) -> Option<String> {
         if rule.match_mode == UriMatchMode::Never {
             return Some("never rule matched".into());
         }
+        // An `exact` or `starts_with` match never leaves the rule's own scheme, host and port.
+        if matches!(rule.match_mode, UriMatchMode::Exact | UriMatchMode::StartsWith) {
+            let same_origin = raw_host(raw).is_some_and(|rh| rh == th)
+                && raw_port(raw) == raw_port(target)
+                && web_scheme(raw) == web_scheme(target);
+            if !same_origin {
+                return Some(format!("{:?} rule {raw:?} matched another origin: {target:?}", rule.match_mode));
+            }
+        }
     }
     None
 }

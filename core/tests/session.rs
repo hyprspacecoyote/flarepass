@@ -116,7 +116,7 @@ fn base64(k: [u8; 32]) -> String {
 
 #[test]
 fn saving_a_new_password_records_the_old_one_once() {
-    use flarepass_core::session::Rebase;
+    use flarepass_core::session::Push;
     let mut s = VaultSession::new(KEY);
     let mut a = item(&id(1), "github.com");
     a.password = Some("old".into());
@@ -133,15 +133,44 @@ fn saving_a_new_password_records_the_old_one_once() {
     let hist: Vec<String> = s.prepare_save(again, "t4").password_history.iter().map(|h| h.password.clone()).collect();
     assert_eq!(hist, ["new", "old"]);
 
-    // 409 on an item the server deleted: a conflict copy under a new id, never the old id.
+    // 409 on an item the server deleted: a conflict copy under a deterministic new id.
     let tomb = keys().encrypt_tombstone(&a.id, 9, "t9").unwrap();
     s.commit(&tomb, None).unwrap();
-    match s.rebase_after_conflict(&a.id, Some(a.clone()), "t10") {
-        Rebase::Retry { item: Some(copy) } => {
+    let pushes = s.rebase_after_conflict(&a.id, Some(a.clone()), None, "t10");
+    let again = s.rebase_after_conflict(&a.id, Some(a.clone()), None, "t10");
+    match (&pushes[..], &again[..]) {
+        ([Push::Upsert { item: copy }], [Push::Upsert { item: same }]) => {
             assert_ne!(copy.id, a.id);
+            assert_eq!(copy.id, same.id, "retries must not create a second copy");
             assert!(copy.title.ends_with(" (Conflict Copy)"));
         }
         other => panic!("{other:?}"),
     }
-    assert!(matches!(s.rebase_after_conflict(&a.id, None, "t10"), Rebase::Done));
+    assert!(s.rebase_after_conflict(&a.id, None, None, "t10").is_empty(), "both deleted: nothing to push");
+}
+
+#[test]
+fn concurrent_edits_merge_instead_of_dropping_the_other_device() {
+    use flarepass_core::session::Push;
+    let mut s = VaultSession::new(KEY);
+    let mut base = item(&id(1), "github.com");
+    base.password = Some("p1".into());
+    let rev1 = keys().encrypt_item(&base, 1, "t1").unwrap();
+    s.apply_pull(&SyncPullResponse { latest_sync_seq: 1, items: vec![rev1] }).unwrap();
+    // Another device renames it; this one changed the password offline.
+    let mut theirs = base.clone();
+    theirs.title = "Renamed on phone".into();
+    theirs.updated_at = "2026-12-02T00:00:00Z".into();
+    let rev2 = keys().encrypt_item(&theirs, 2, "t2").unwrap();
+    s.apply_pull(&SyncPullResponse { latest_sync_seq: 2, items: vec![rev2] }).unwrap();
+    let mut mine = base.clone();
+    mine.password = Some("p2".into());
+    mine.updated_at = "2026-12-01T12:00:00Z".into();
+    match &s.rebase_after_conflict(&base.id, Some(mine), Some(base.clone()), "t3")[..] {
+        [Push::Upsert { item }] => {
+            assert_eq!(item.title, "Renamed on phone", "the other device's rename survives");
+            assert_eq!(item.password.as_deref(), Some("p2"), "this device's password change survives");
+        }
+        other => panic!("{other:?}"),
+    }
 }

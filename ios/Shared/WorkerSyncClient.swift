@@ -62,8 +62,8 @@ public final class WorkerSyncClient: Sendable {
             throw WorkerSyncError.httpStatus((res as? HTTPURLResponse)?.statusCode ?? 0)
         }
         let pull = try Core.decoder.decode(SyncPullResponse.self, from: data)
-        // Cheap guard for callers that cache the pull directly; UnlockedVault.applyPull also checks
-        // revisions and tombstones.
+        // Refuse a server that rewinds the sync cursor. A pull applied through
+        // UnlockedVault.applyPull is also checked for revision rollbacks and tombstones.
         if pull.latestSyncSeq < since {
             throw WorkerSyncError.syncRollback
         }

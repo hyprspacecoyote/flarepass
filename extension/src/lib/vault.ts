@@ -52,7 +52,8 @@ interface EncryptedPendingOp {
 }
 
 type PendingOpPayload =
-  | { kind: "upsert"; item: VaultItem }
+  /** `base` is the server's copy when the edit was queued (for the three-way merge on 409). */
+  | { kind: "upsert"; item: VaultItem; base?: VaultItem | null }
   | { kind: "delete"; itemId: string; deletedAt: string };
 
 function isOfflineOrTransientError(err: unknown): boolean {
@@ -522,8 +523,16 @@ export class ExtensionVaultStore {
     return JSON.parse(this.session.openPending(encOp.itemId, encOp.nonce_b64, encOp.ciphertext_b64)) as PendingOpPayload;
   }
 
-  /** Flushes encrypted offline mutations to the Worker, auto-resolving 409 conflicts. */
-  async flushPendingOps(): Promise<number> {
+  private flushChain: Promise<unknown> = Promise.resolve();
+
+  /** Flushes encrypted offline mutations to the Worker, auto-resolving 409 conflicts. One at a time. */
+  flushPendingOps(): Promise<number> {
+    const run = this.flushChain.then(() => this.flushPendingOpsNow());
+    this.flushChain = run.catch(() => {});
+    return run;
+  }
+
+  private async flushPendingOpsNow(): Promise<number> {
     // Without an open session nothing can be read; never treat that as a corrupt entry.
     if (!this.isUnlocked() || !this.vault || !this.cache.serverOrigin || !this.token) return 0;
     const queue = await this.withPendingOpsLock(() => this.loadEncryptedPendingOps());
@@ -598,36 +607,47 @@ export class ExtensionVaultStore {
     await this.persistEncryptedItems([enc]);
   }
 
+  private async pushOp(api: WorkerApiClient, op: PendingOpPayload, nowIso: string): Promise<void> {
+    if (op.kind === "upsert") await this.putAndCommit(api, { ...op.item, updated_at: nowIso }, op.item.id, nowIso);
+    else await this.putAndCommit(api, null, op.itemId, op.deletedAt);
+  }
+
+  /**
+   * Pushes a queued edit. On 409 it pulls the latest state and lets the core resolve the
+   * conflict (`session_rebase` = `SyncEngine::resolve_conflict`, the policy desktop uses too):
+   * a three-way merge, a conflict copy under a deterministic id, or nothing left to do.
+   */
   private async pushOpWithConflictRetry(api: WorkerApiClient, op: PendingOpPayload): Promise<void> {
-    const tryPush = async (attempt: number): Promise<void> => {
-      const itemId = op.kind === "upsert" ? op.item.id : op.itemId;
+    const originalId = op.kind === "upsert" ? op.item.id : op.itemId;
+    let pushes: PendingOpPayload[] = [op];
+    for (let conflicts = 0; pushes.length > 0; ) {
+      const next = pushes[0]!;
+      const itemId = next.kind === "upsert" ? next.item.id : next.itemId;
       const nowIso = new Date().toISOString();
       try {
-        if (op.kind === "upsert") {
-          await this.putAndCommit(api, { ...op.item, updated_at: nowIso }, itemId, nowIso);
-        } else {
-          await this.putAndCommit(api, null, itemId, op.deletedAt);
-        }
+        await this.pushOp(api, next, nowIso);
+        pushes = pushes.slice(1);
       } catch (err) {
-        if (err instanceof ApiError && err.status === 409 && attempt < 2) {
-          // Pull the latest state, then let the core decide: done, conflict copy, or retry.
-          const pull = await api.syncPull(this.cache.lastSyncSeq);
-          await this.applyPull(pull);
-          const next = this.session.rebase(itemId, op.kind === "upsert" ? op.item : null, nowIso);
-          if (next.action === "done") {
-            this.mirror(this.session.unstage(itemId));
-            return; // Already deleted on server.
-          }
-          if (op.kind === "upsert" && next.item) {
-            if (next.item.id !== itemId) this.mirror(this.session.unstage(itemId)); // conflict copy
-            op = { kind: "upsert", item: next.item };
-          }
-          return tryPush(attempt + 1);
-        }
-        throw err;
+        if (!(err instanceof ApiError && err.status === 409) || ++conflicts > 2) throw err;
+        await this.applyPull(await api.syncPull(this.cache.lastSyncSeq));
+        const resolved = this.session.rebase(
+          itemId,
+          next.kind === "upsert" ? next.item : null,
+          next.kind === "upsert" ? (next.base ?? null) : null,
+          next.kind === "delete" ? next.deletedAt : nowIso,
+        );
+        const derived: PendingOpPayload[] = resolved.map((p) =>
+          p.kind === "upsert"
+            ? { kind: "upsert", item: p.item, base: this.session.serverItem(p.item.id) }
+            : { kind: "delete", itemId: p.item_id, deletedAt: p.deleted_at },
+        );
+        // Keep new conflict copies visible while they are pushed.
+        for (const d of derived) if (d.kind === "upsert" && d.item.id !== itemId) this.mirror(this.session.stage(d.item.id, d.item));
+        pushes = [...derived, ...pushes.slice(1)];
       }
-    };
-    await tryPush(0);
+    }
+    // Everything derived from the edit is on the server; drop whatever is still staged for it.
+    this.mirror(this.session.unstage(originalId));
   }
 
   async saveItem(item: VaultItem): Promise<{ queued?: boolean }> {
@@ -645,7 +665,7 @@ export class ExtensionVaultStore {
       return { queued: false };
     } catch (err) {
       if (isOfflineOrTransientError(err)) {
-        await this.enqueuePendingOp({ kind: "upsert", item });
+        await this.enqueuePendingOp({ kind: "upsert", item, base: this.session.serverItem(item.id) });
         if (err instanceof ApiError && err.status === 401) {
           await this.lock();
         }

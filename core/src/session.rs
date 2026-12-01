@@ -11,7 +11,7 @@ use crate::crypto::{DecryptedEntry, EncryptedItem, UnlockedKeys};
 use crate::error::{Result, VaultError};
 use crate::model::domain::{match_items_for_url_with_rules, site_group_key};
 use crate::model::{PasskeyRecord, UriMatchMode, VaultItem, search_items_with_trashed};
-use crate::sync::{LocalVaultState, SyncEngine, SyncPullResponse};
+use crate::sync::{ConflictResolution, LocalVaultState, PendingOp, SyncEngine, SyncPullResponse};
 
 const PENDING_AAD_PREFIX: &str = "vw-v1:pending-op:";
 
@@ -291,61 +291,57 @@ impl VaultSession {
     }
 }
 
-/// What to do with a queued edit after the server answered 409 and the latest state was pulled.
+/// A write to push after a 409 was resolved (see `VaultSession::rebase_after_conflict`).
 #[derive(Debug, serde::Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Rebase {
-    /// Push again: this item (the same id, or a conflict copy under a new id), or the delete.
-    Retry { item: Option<VaultItem> },
-    /// Nothing left to push: the server already deleted the item.
-    Done,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Push {
+    /// Save this item (the merged edit, or a conflict copy under a new id).
+    Upsert { item: VaultItem },
+    /// Delete this id.
+    Delete { item_id: String, deleted_at: String },
 }
 
 impl VaultSession {
-    /// Before saving `item`: when its password changed, record the previous one at the front of
-    /// `password_history` (kept to 20). The item's own history wins over the stored one.
+    /// Before saving `item`: the stored password history is kept and, when the password changed,
+    /// the previous one is recorded first (`VaultItem::set_password`, as on desktop).
     pub fn prepare_save(&self, mut item: VaultItem, now_iso: &str) -> VaultItem {
         let Some(existing) = self.get(&item.id) else { return item };
-        let Some(prev) = existing.password.as_deref().filter(|p| !p.is_empty()) else { return item };
-        if Some(prev) == item.password.as_deref() {
-            return item;
-        }
-        let mut history = if item.password_history.is_empty() { existing.password_history.clone() } else { item.password_history.clone() };
-        if history.first().map(|h| h.password.as_str()) != Some(prev) {
-            history.insert(0, crate::model::PasswordHistoryEntry { password: prev.to_string(), changed_at: now_iso.to_string() });
-            history.truncate(20);
-        }
-        item.password_history = history;
+        let new_password = item.password.take();
+        item.password = existing.password.clone();
+        item.password_history = existing.password_history.clone();
+        item.set_password(new_password, now_iso);
         item
     }
 
-    /// After a 409 on a queued edit (and a pull of the latest server state): a delete the server
-    /// already made is done; an edit to an item the server deleted becomes a conflict copy under
-    /// a new id (never resurrecting the old one); otherwise retry, keeping the server's diverging
-    /// password in the edit's history.
-    pub fn rebase_after_conflict(&self, item_id: &str, item: Option<VaultItem>, now_iso: &str) -> Rebase {
-        let Some(mut item) = item else {
-            return if self.is_tombstoned(item_id) { Rebase::Done } else { Rebase::Retry { item: None } };
+    /// After a 409 on a queued edit (and a pull of the latest server state), what to push now.
+    /// This is `SyncEngine::resolve_conflict`, the conflict contract every client follows:
+    /// both sides deleted -> nothing; edited an item the server deleted -> a conflict copy
+    /// (deterministic id); both edited -> three-way merge against `base` (the server copy when
+    /// the edit was queued); deleted an item the server edited -> a conflict copy of the server's
+    /// edit, then the delete.
+    pub fn rebase_after_conflict(
+        &self,
+        item_id: &str,
+        local: Option<VaultItem>,
+        base: Option<VaultItem>,
+        deleted_at: &str,
+    ) -> Vec<Push> {
+        let pending = match local {
+            Some(local) => PendingOp::Upsert { base: base.map(Box::new), local: Box::new(local) },
+            None => PendingOp::Delete { item_id: item_id.to_string(), deleted_at: deleted_at.to_string() },
         };
-        if self.is_tombstoned(item_id) {
-            item.id = uuid::Uuid::new_v4().to_string();
-            if !item.title.ends_with(" (Conflict Copy)") {
-                item.title.push_str(" (Conflict Copy)");
-            }
-            return Rebase::Retry { item: Some(item) };
+        let server_entry = match self.server_item(item_id).filter(|_| !self.is_tombstoned(item_id)) {
+            Some(item) => DecryptedEntry::Item(Box::new(item.clone())),
+            None => DecryptedEntry::Tombstone(crate::crypto::Tombstone { id: item_id.to_string(), deleted_at: deleted_at.to_string() }),
+        };
+        match SyncEngine::resolve_conflict(pending, self.revision(item_id), &server_entry) {
+            ConflictResolution::AcceptTombstone { .. } => Vec::new(),
+            ConflictResolution::AcceptTombstoneAndFork { conflict_copy, .. } => vec![Push::Upsert { item: *conflict_copy }],
+            ConflictResolution::MergeAndRetry { merged_item, .. } => vec![Push::Upsert { item: *merged_item }],
+            ConflictResolution::RebaseDeleteWithConflictCopy { tombstone_id, deleted_at, conflict_copy, .. } => vec![
+                Push::Upsert { item: *conflict_copy },
+                Push::Delete { item_id: tombstone_id, deleted_at },
+            ],
         }
-        if let Some(server) = self.server_item(item_id) {
-            if let Some(pw) = server.password.as_deref().filter(|p| !p.is_empty()) {
-                if Some(pw) != item.password.as_deref() {
-                    let mut history = if item.password_history.is_empty() { server.password_history.clone() } else { item.password_history.clone() };
-                    if !history.iter().any(|h| h.password == pw) {
-                        history.insert(0, crate::model::PasswordHistoryEntry { password: pw.to_string(), changed_at: now_iso.to_string() });
-                    }
-                    history.truncate(20);
-                    item.password_history = history;
-                }
-            }
-        }
-        Rebase::Retry { item: Some(item) }
     }
 }

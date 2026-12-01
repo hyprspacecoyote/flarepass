@@ -8,7 +8,8 @@ call, `bridge::call(json)`, and `core/src/bridge.rs` lists every operation. Type
 
 What lives in the core: Argon2id and HKDF, AES-GCM envelopes, wrapped vault keys, PIN blobs,
 the offline-queue envelope, the item model, the unlocked vault (`session.rs`: server state,
-queued edits, site index), sync-pull validation, password history and the 409 rebase policy,
+queued edits, site index), sync-pull validation, password history (`VaultItem::set_password`) and the
+409 conflict policy (`SyncEngine::resolve_conflict`; desktop and the extension use the same one),
 host normalisation and the Public Suffix List, login matching, never-fill, WebAuthn RP IDs,
 search, vault health, HIBP hashing, TOTP, the generator, and the Bitwarden, 1Password, CSV and
 Ente importers.
@@ -22,12 +23,24 @@ replaced.
 | --- | --- | --- |
 | Passkey creation and ES256 signing | `extension/src/lib/webauthn.ts` | Only one implementation exists (WebCrypto ECDSA P-256 plus CTAP2 CBOR), so nothing is duplicated. RP-ID validation, the security decision, is in the core. |
 | Argon2id cost | — | No measured reason to keep `hash-wasm`: Rust in WebAssembly takes 93 ms against `hash-wasm`'s 96 ms at 64 MiB / 3 passes (Node), and 79 ms against 101 ms before the login request in Chromium (`docs/PERFORMANCE.md`). It was removed. |
-| The WebAssembly module in the MV3 service worker | — | 3.7 MB, initialised in 2.8 ms (V8 compiles it lazily). The Chromium (99/99) and Firefox/Zen (11/11) gauntlets run against it. No native fallback was needed. |
+| The WebAssembly module in the MV3 service worker | — | 4.1 MB, initialised in under 3 ms (V8 compiles it lazily). The Chromium (99/99) and Firefox/Zen (11/11) gauntlets run against it. No native fallback was needed. |
 | iOS AutoFill memory | — | The AutoFill extension never runs Argon2id (the vault key comes from the Keychain). Opening a 10,000-item vault through UniFFI peaked at 119 MB RSS, against 105 MB for native Rust given the same 9.6 MB request; the Swift layer adds about 14 MB. Typical vaults (hundreds of items) use a small fraction of that. |
 | Folder/category labels for display | `ui/categories.ts` | Shared by the extension popup and the desktop frontend, and synchronous in both. It has its own small host helper (`hostname` minus `www.`), used only to pick a display category, never to decide a fill. |
 | Port-scope toggles in the popup | `extension/src/lib/item-meta.ts` | UI editing of an item's `uris`; it reads hosts and ports through the core. |
 | Type declarations | `extension/src/lib/types.ts`, `ios/Shared/VaultModels.swift` | Shapes of the JSON the bridge returns, with no logic (the Swift models are plain `Codable` views with no decoding defaults of their own). The Rust model types zeroize on drop, which rules out generating them with UniFFI. |
 | The Worker | `worker/` | The server is out of scope: it stores opaque ciphertext and has no client-side vault logic. |
+
+## Notes
+
+- The bridge still has operations that take or return raw master and wrap keys
+  (`derive_master_key`, `split_master_key`, `unlock_from_master`, `wrap_vault_key`,
+  `unwrap_vault_key`, `new_vault_key`). The frozen corpus and the differential oracle call them
+  to pin the format. App code uses the `key_*` operations (`MasterKey` in `core.ts`), which keep
+  those keys inside Rust.
+- An item envelope whose JSON no longer fits the item model (for example a passkey with no
+  `rp_id`, which the old TypeScript importer could write) is skipped on unlock and fails an
+  all-or-nothing pull. The desktop app behaves the same, and the corpus contains no such
+  envelope.
 
 ## Building
 

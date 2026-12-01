@@ -232,6 +232,9 @@ let renderGeneration = 0;
 interface ItemPage {
   ok: boolean;
   error?: string;
+  /** The vault changed since the first page: the list must be drawn again. */
+  stale?: boolean;
+  version: number;
   matched: ItemSummary[];
   favorites: ItemSummary[];
   results: ItemSummary[];
@@ -242,7 +245,7 @@ interface ItemPage {
 /** About two screens of rows: drawn before anything else so the list is usable at once. */
 const FIRST_PAGE = 24;
 const NEXT_PAGE = 60;
-const queryItems = (offset: number, limit: number) =>
+const queryItems = (offset: number, limit: number, version?: number) =>
   sendBg<ItemPage>({
     type: "QUERY_ITEMS",
     url: currentTabUrl,
@@ -250,6 +253,7 @@ const queryItems = (offset: number, limit: number) =>
     filter: activeFilter,
     offset,
     limit,
+    version,
   });
 
 /** Draws the vault list from the first page; `first` lets init() start the query before STATUS returns. */
@@ -289,7 +293,8 @@ async function refreshItems(first?: Promise<ItemPage>) {
     if (!entries.some((e) => e.isIntersecting)) return;
     more.disconnect();
     if (gen !== renderGeneration) return; // a newer search replaced this list
-    const next = await queryItems(offset, NEXT_PAGE);
+    const next = await queryItems(offset, NEXT_PAGE, res.version);
+    if (next.stale && gen === renderGeneration) return void refreshItems();
     if (!next.ok || gen !== renderGeneration) return;
     sentinel.before(...next.results.map((i) => renderItemCard(i, fillModeFor(i))));
     offset += next.results.length;

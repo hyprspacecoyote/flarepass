@@ -14,7 +14,7 @@ BENCH_EXT_DIR=<other>/extension/dist/chrome npm run bench:run   # any other buil
 | --- | --- |
 | **(a)** popup opened → item list usable | a fresh popup document (what a toolbar click creates), from navigation start to the first rows of the list being drawn; service worker running and vault unlocked; 300 ms between opens |
 | **(b)** master password → unlocked, without Argon2id | from the login request reaching the server (it is sent right after the KDF) to the popup's unlock reply; local cache warm, nothing new on the server |
-| **(c)** search keystroke → results | from the input event to the list being replaced, over 38 keystrokes typed once each (growing prefixes, clearing, and queries with no results), so no keystroke repeats an earlier query |
+| **(c)** search keystroke → results | from the input event to the list being replaced, over 38 keystrokes: growing prefixes, clearing the box, and queries with no results. Each keystroke differs from the one before it, so the per-query memo is never hit |
 
 ## Results (median, MacBook Air M5, Chromium headless)
 

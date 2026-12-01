@@ -902,6 +902,8 @@ async function handleMessage(
         const trashed = store.getItems().filter((i) => Boolean(i.trashed_at)).map(summaryOf);
         return { ok: true, matched: [], results: page(trashed), total: trashed.length };
       }
+      // A later page of a list that has since changed would skip or repeat rows: tell the popup to start over.
+      if (msg.offset && msg.version !== store.version) return { ok: false, stale: true };
       const url = typeof msg.url === "string" ? msg.url : "";
       const query = typeof msg.query === "string" ? msg.query : "";
       const filter = typeof msg.filter === "string" ? msg.filter : "all";
@@ -916,6 +918,7 @@ async function handleMessage(
         total: shown.length,
         groups,
         favCount: favorites.length,
+        version: store.version,
       };
     }
 
