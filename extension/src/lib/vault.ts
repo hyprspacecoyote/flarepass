@@ -3,24 +3,19 @@ import {
   assertNoKdfDowngrade,
   base64ToBytes,
   bytesToBase64,
-  createDefaultKdfParams,
-  decryptAesGcm,
-  decryptAttachment,
-  decryptEntry,
+  defaultKdf,
   deriveMasterKey,
-  encryptAesGcm,
-  encryptAttachment,
-  encryptItem,
-  encryptTombstone,
   ENVELOPE_VERSION,
-  randomBytes,
+  newVaultKey,
+  normalizeServerOrigin,
+  pinUnwrap,
+  pinWrap,
+  VaultSession,
   splitMasterKey,
-  unlockFromMasterKey,
-  unwrapPinPayload,
-  wrapPinPayload,
+  unlockFromMaster,
   wrapVaultKey,
-} from "./crypto.js";
-import { matchItemsForUrl, siteGroupKey } from "./domain.js";
+  type Changes,
+} from "./core.js";
 import type {
   AttachmentMeta,
   EncryptedItem,
@@ -70,7 +65,6 @@ function isOfflineOrTransientError(err: unknown): boolean {
   return true; // TypeError: Failed to fetch / network unreachable
 }
 const DEFAULT_LOCK_TIMEOUT_MINUTES = 30;
-const DECRYPT_BATCH_SIZE = 64;
 
 export interface LocalEncryptedCache {
   serverOrigin: string;
@@ -110,20 +104,6 @@ export function deviceLabel(): string {
   return os ? `${browser} · ${os}` : browser;
 }
 
-export function normalizeServerOrigin(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) throw new Error("Enter your Flarepass server address");
-  // Accept a bare host ("flarepass.you.workers.dev") as well as a full URL with any path.
-  // A bare localhost address means a local dev server, which only speaks plain http.
-  const local = /^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(trimmed);
-  const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `${local ? "http" : "https"}://${trimmed}`);
-  const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  if (url.protocol !== "https:" && !(isLocal && url.protocol === "http:")) {
-    throw new Error("Server URL must use HTTPS (or http://localhost for local development)");
-  }
-  return url.origin;
-}
-
 function kdfEqual(a: KdfParams, b: KdfParams): boolean {
   return (
     a.algorithm === b.algorithm &&
@@ -136,71 +116,52 @@ function kdfEqual(a: KdfParams, b: KdfParams): boolean {
 
 export class ExtensionVaultStore {
   private cache: LocalEncryptedCache = { ...EMPTY_CACHE };
-  private vaultKey: Uint8Array | null = null;
+  /** Base64 vault key, kept only to persist the session; the key in use lives in the Rust session. */
+  private vaultKeyB64: string | null = null;
   private token: string | null = null;
   private unlockedAt = 0;
+  /** The unlocked vault in the Rust core (null while locked). */
+  private vault: VaultSession | null = null;
+  /** Read-only mirror of the session's visible items, for the UI. Rust decides what is in it. */
   private decryptedItems = new Map<string, VaultItem>();
-  private revisions = new Map<string, number>();
-  /** O(1) lookup index: eTLD+1 group key -> item IDs. */
-  private domainIndex = new Map<string, Set<string>>();
-  /** Items with non-domain URI rules (regex / starts_with / exact) checked alongside domainIndex. */
-  private specialRuleIds = new Set<string>();
 
-  private indexItemForDomain(item: VaultItem): void {
-    this.unindexItemForDomain(item.id);
-    if (item.trashed_at) return;
-    let hasSpecial = false;
-    const keys = new Set<string>();
-    if (item.uris && item.uris.length > 0) {
-      for (const r of item.uris) {
-        if (r.match_mode === "never") continue;
-        if (r.match_mode === "regex" || r.match_mode === "starts_with" || r.match_mode === "exact") {
-          hasSpecial = true;
-        }
-        const g = siteGroupKey(r.uri);
-        if (g) keys.add(g);
-      }
-    } else {
-      for (const d of item.domains) {
-        const g = siteGroupKey(d);
-        if (g) keys.add(g);
-      }
-    }
-    for (const k of keys) {
-      let set = this.domainIndex.get(k);
-      if (!set) {
-        set = new Set();
-        this.domainIndex.set(k, set);
-      }
-      set.add(item.id);
-    }
-    if (hasSpecial) this.specialRuleIds.add(item.id);
+  private mirror(changes: Changes): void {
+    for (const id of changes.removed) this.decryptedItems.delete(id);
+    for (const item of changes.upserted) this.decryptedItems.set(item.id, item);
   }
 
-  private unindexItemForDomain(id: string): void {
-    this.specialRuleIds.delete(id);
-    for (const set of this.domainIndex.values()) {
-      set.delete(id);
-    }
+  private get session(): VaultSession {
+    if (!this.vault) throw new Error("Vault is locked");
+    return this.vault;
   }
 
-  /** O(1) indexed URL matcher (avoids scanning & PSL-parsing all items on every input focus). */
+  private resetUnlocked(): void {
+    this.vault?.close();
+    this.vault = null;
+    this.vaultKeyB64 = null;
+    this.decryptedItems.clear();
+  }
+
+  /** Logins to offer on `targetUrl`, best first (decided by the Rust core). */
   matchForUrl(targetUrl: string, neverFillDomains: string[] = []): VaultItem[] {
-    const group = siteGroupKey(targetUrl);
-    const candidateIds = new Set<string>(this.specialRuleIds);
-    if (group) {
-      const bucket = this.domainIndex.get(group);
-      if (bucket) {
-        for (const id of bucket) candidateIds.add(id);
-      }
-    }
-    if (candidateIds.size === 0) return [];
-    const candidates: VaultItem[] = [];
-    for (const id of candidateIds) {
-      const it = this.decryptedItems.get(id);
-      if (it) candidates.push(it);
-    }
-    return matchItemsForUrl(candidates, targetUrl, neverFillDomains);
+    if (!this.vault) return [];
+    return this.session.match(targetUrl, neverFillDomains).flatMap((id) => this.decryptedItems.get(id) ?? []);
+  }
+
+  /** Vault health from the Rust core (weak, reused and no-2FA logins). */
+  health() {
+    return this.session.health();
+  }
+
+  /** Would the Rust matcher offer `itemId` on `url`? (The only test used before filling.) */
+  offers(itemId: string, url: string, neverFillDomains: string[] = []): boolean {
+    return Boolean(this.vault) && this.session.match(url, neverFillDomains).includes(itemId);
+  }
+
+  /** Items matching `query`, ranked (all items for an empty query). */
+  search(query: string, includeTrashed = false): VaultItem[] {
+    if (!this.vault) return [];
+    return this.session.search(query, includeTrashed).flatMap((id) => this.decryptedItems.get(id) ?? []);
   }
 
   private isSessionExpired(unlockedAt: number): boolean {
@@ -220,21 +181,21 @@ export class ExtensionVaultStore {
     this.cache.lockTimeoutMinutes = Math.floor(minutes);
     await this.persistMeta();
     // Adds or removes the on-disk copy so it exists only while Never is selected.
-    if (this.vaultKey && this.token) await this.persistSession();
+    if (this.vaultKeyB64 && this.token) await this.persistSession();
     else await chrome.storage.local.remove(NEVER_LOCK_SESSION_KEY);
   }
 
   /** Saves the unlocked session for this browser session, and to disk too when auto-lock is Never. */
   private async persistSession(): Promise<void> {
-    if (!this.vaultKey || !this.token) return;
-    const session: SessionState = {
-      vaultKeyB64: bytesToBase64(this.vaultKey),
+    if (!this.vaultKeyB64 || !this.token) return;
+    const state: SessionState = {
+      vaultKeyB64: this.vaultKeyB64,
       token: this.token,
       unlockedAt: this.unlockedAt,
     };
-    await chrome.storage.session.set({ [SESSION_KEY]: session });
+    await chrome.storage.session.set({ [SESSION_KEY]: state });
     if (this.cache.lockTimeoutMinutes === NEVER_LOCK) {
-      await chrome.storage.local.set({ [NEVER_LOCK_SESSION_KEY]: session });
+      await chrome.storage.local.set({ [NEVER_LOCK_SESSION_KEY]: state });
     } else {
       await chrome.storage.local.remove(NEVER_LOCK_SESSION_KEY);
     }
@@ -272,7 +233,7 @@ export class ExtensionVaultStore {
         await this.lock();
         return;
       }
-      this.vaultKey = base64ToBytes(s.vaultKeyB64);
+      this.vaultKeyB64 = s.vaultKeyB64;
       this.token = s.token;
       this.unlockedAt = s.unlockedAt;
       await this.rebuildDecryptedIndex();
@@ -310,7 +271,7 @@ export class ExtensionVaultStore {
   }
 
   isUnlocked(): boolean {
-    if (!this.vaultKey || !this.token) return false;
+    if (!this.vaultKeyB64 || !this.token) return false;
     if (this.isSessionExpired(this.unlockedAt)) {
       void this.lock();
       return false;
@@ -333,15 +294,9 @@ export class ExtensionVaultStore {
   async lock(revokeServerSession = true): Promise<void> {
     const prevToken = this.token;
     const prevOrigin = this.cache.serverOrigin;
-    if (this.vaultKey) {
-      this.vaultKey.fill(0);
-      this.vaultKey = null;
-    }
+    this.resetUnlocked();
     this.token = null;
     this.unlockedAt = 0;
-    this.decryptedItems.clear();
-    this.domainIndex.clear();
-    this.specialRuleIds.clear();
     await chrome.storage.session.remove(SESSION_KEY);
     await chrome.storage.local.remove(NEVER_LOCK_SESSION_KEY);
     if (revokeServerSession && prevToken && prevOrigin) {
@@ -357,13 +312,9 @@ export class ExtensionVaultStore {
     const serverOrigin = normalizeServerOrigin(rawServerUrl);
     if (masterPassword.length < 12) throw new Error("Master password must be at least 12 characters.");
 
-    const kdf = createDefaultKdfParams();
-    const masterKey = await deriveMasterKey(masterPassword, kdf);
-    const { authKey, wrapKey } = await splitMasterKey(masterKey);
-    const vaultKey = randomBytes(32);
-    const wrappedVaultKey = await wrapVaultKey(wrapKey, vaultKey);
-    masterKey.fill(0);
-    wrapKey.fill(0);
+    const kdf = defaultKdf();
+    const { auth_key_b64, wrap_key_b64 } = splitMasterKey(deriveMasterKey(masterPassword, kdf));
+    const { vault_key_b64, wrapped: wrappedVaultKey } = newVaultKey(wrap_key_b64);
 
     const api = new WorkerApiClient(serverOrigin);
     const res = await api.initVault({
@@ -371,10 +322,9 @@ export class ExtensionVaultStore {
       version: ENVELOPE_VERSION,
       kdf,
       wrapped_vault_key: wrappedVaultKey,
-      auth_key_b64: bytesToBase64(authKey),
+      auth_key_b64,
       device_label: deviceLabel(),
     });
-    authKey.fill(0);
 
     await this.clearPersistedItems();
     this.cache = {
@@ -385,11 +335,9 @@ export class ExtensionVaultStore {
       metadata: res.metadata,
       lastSyncSeq: res.metadata.latest_sync_seq,
     };
-    this.decryptedItems.clear();
-    this.domainIndex.clear();
-    this.specialRuleIds.clear();
-    this.revisions.clear();
-    this.vaultKey = vaultKey;
+    this.resetUnlocked();
+    this.vault = new VaultSession(vault_key_b64);
+    this.vaultKeyB64 = vault_key_b64;
     this.token = res.token;
     this.unlockedAt = Date.now();
     await this.persistMeta();
@@ -427,33 +375,30 @@ export class ExtensionVaultStore {
     const localSince = switchingServer ? 0 : this.cache.lastSyncSeq;
 
     let loginRes: Awaited<ReturnType<WorkerApiClient["login"]>> | null = null;
-    let masterKey: Uint8Array | null = null;
+    let masterKeyB64: string | null = null;
 
     // Fast 1-roundtrip path: if pinnedKdf is cached for this server, skip GET /api/meta
     // and piggyback delta sync (`since`) onto POST /api/login.
     if (!switchingServer && this.cache.pinnedKdf) {
       try {
-        const candidateMaster = await deriveMasterKey(masterPassword, this.cache.pinnedKdf);
-        const { authKey } = await splitMasterKey(candidateMaster);
+        const candidate = deriveMasterKey(masterPassword, this.cache.pinnedKdf);
         const res = await api.login({
-          auth_key_b64: bytesToBase64(authKey),
+          auth_key_b64: splitMasterKey(candidate).auth_key_b64,
           totp_code: totpCode,
           device_label: deviceLabel(),
           since: localSince,
         });
         assertNoKdfDowngrade(this.cache.pinnedKdf, res.metadata.kdf);
         if (kdfEqual(this.cache.pinnedKdf, res.metadata.kdf)) {
-          masterKey = candidateMaster;
+          masterKeyB64 = candidate;
           loginRes = res;
-        } else {
-          candidateMaster.fill(0);
         }
       } catch {
         // Fall through to standard /meta + /login flow (e.g., if server rotated KDF).
       }
     }
 
-    if (!loginRes || !masterKey) {
+    if (!loginRes || !masterKeyB64) {
       const metaPublic = await api.getMeta();
       if (!metaPublic.initialized || !metaPublic.kdf) {
         throw new Error("Vault is not initialized on this server yet.");
@@ -462,34 +407,28 @@ export class ExtensionVaultStore {
         assertNoKdfDowngrade(this.cache.pinnedKdf, metaPublic.kdf);
       }
 
-      masterKey = await deriveMasterKey(masterPassword, metaPublic.kdf);
-      const { authKey } = await splitMasterKey(masterKey);
+      masterKeyB64 = deriveMasterKey(masterPassword, metaPublic.kdf);
       loginRes = await api.login({
-        auth_key_b64: bytesToBase64(authKey),
+        auth_key_b64: splitMasterKey(masterKeyB64).auth_key_b64,
         totp_code: totpCode,
         device_label: deviceLabel(),
         since: localSince,
       });
 
       if (!kdfEqual(metaPublic.kdf, loginRes.metadata.kdf)) {
-        masterKey.fill(0);
         throw new Error("Server returned mismatched KDF parameters between /meta and /login");
       }
     }
 
-    const unlocked = await unlockFromMasterKey(masterKey, loginRes.metadata.wrapped_vault_key);
-    masterKey.fill(0);
+    const unlocked = unlockFromMaster(masterKeyB64, loginRes.metadata.wrapped_vault_key);
 
     if (switchingServer) {
       await this.clearPersistedItems();
       this.cache = { ...EMPTY_CACHE, lockTimeoutMinutes: this.cache.lockTimeoutMinutes };
-      this.decryptedItems.clear();
-      this.domainIndex.clear();
-      this.specialRuleIds.clear();
-      this.revisions.clear();
     }
 
-    this.vaultKey = unlocked.vaultKey;
+    this.resetUnlocked();
+    this.vaultKeyB64 = unlocked.vault_key_b64;
     this.token = loginRes.token;
     this.unlockedAt = Date.now();
     this.cache.serverOrigin = serverOrigin;
@@ -513,67 +452,17 @@ export class ExtensionVaultStore {
    * and cross-pull revision rollbacks before mutating any local state.
    */
   async applyPull(pull: SyncPullResponse): Promise<{ pulled: number; latestSyncSeq: number }> {
-    if (!this.vaultKey) throw new Error("Vault is locked");
-    if (pull.latest_sync_seq < this.cache.lastSyncSeq) {
-      throw new Error("Server sync_seq rollback detected");
-    }
-
-    // 1. Validate ALL revisions & tombstone finality (against local state and within this batch) BEFORE mutating state.
-    const seen = new Map<string, { rev: number; deleted: boolean }>();
-    for (const enc of pull.items) {
-      if (!Number.isInteger(enc.revision) || enc.revision <= 0) {
-        throw new Error(`Server sent invalid revision ${enc.revision} on item ${enc.id}`);
-      }
-      const prevInBatch = seen.get(enc.id);
-      if (prevInBatch !== undefined && enc.revision <= prevInBatch.rev) {
-        throw new Error(`Server sent non-monotonic duplicate item ${enc.id} in sync batch`);
-      }
-      const prevLocalRev = this.revisions.get(enc.id) ?? 0;
-      const prevLocalTomb = Boolean(this.cache.encryptedItems[enc.id]?.deleted);
-      const effectiveRev = prevInBatch ? prevInBatch.rev : prevLocalRev;
-      const effectiveTomb = prevLocalTomb || Boolean(prevInBatch?.deleted);
-
-      if (enc.revision < effectiveRev) {
-        throw new Error(`Server revision rollback on item ${enc.id}`);
-      }
-      if (effectiveTomb && !enc.deleted) {
-        throw new Error(`Server attempted to resurrect tombstone on item ${enc.id}`);
-      }
-      seen.set(enc.id, { rev: enc.revision, deleted: enc.deleted || effectiveTomb });
-    }
-
-    // 2. Decrypt ALL items in parallel chunks of 64 into a staging array (all-or-nothing).
-    const staged: Array<{ enc: EncryptedItem; entry: Awaited<ReturnType<typeof decryptEntry>> }> = [];
-    for (let i = 0; i < pull.items.length; i += DECRYPT_BATCH_SIZE) {
-      const batch = pull.items.slice(i, i + DECRYPT_BATCH_SIZE);
-      const decrypted = await Promise.all(
-        batch.map(async (enc) => ({ enc, entry: await decryptEntry(this.vaultKey!, enc) })),
-      );
-      staged.push(...decrypted);
-    }
-
-    // 3. Commit staged items atomically only after every item verified & decrypted cleanly.
-    const changed: EncryptedItem[] = [];
-    for (const { enc, entry } of staged) {
-      this.cache.encryptedItems[enc.id] = enc;
-      this.revisions.set(enc.id, enc.revision);
-      changed.push(enc);
-      if (entry.kind === "item") {
-        this.decryptedItems.set(enc.id, entry.item);
-        this.indexItemForDomain(entry.item);
-      } else {
-        this.decryptedItems.delete(enc.id);
-        this.unindexItemForDomain(enc.id);
-      }
-    }
-
+    if (!this.vaultKeyB64) throw new Error("Vault is locked");
+    const { changes } = this.session.applyPull(pull);
+    for (const enc of pull.items) this.cache.encryptedItems[enc.id] = enc;
+    this.mirror(changes);
     this.cache.lastSyncSeq = pull.latest_sync_seq;
-    await this.persistEncryptedItems(changed);
+    await this.persistEncryptedItems(pull.items);
     return { pulled: pull.items.length, latestSyncSeq: pull.latest_sync_seq };
   }
 
   async sync(): Promise<{ pulled: number; latestSyncSeq: number; flushed?: number }> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.cache.serverOrigin || !this.token) {
+    if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token) {
       throw new Error("Vault is locked or not configured");
     }
     const flushed = await this.flushPendingOps();
@@ -607,25 +496,23 @@ export class ExtensionVaultStore {
   }
 
   private async enqueuePendingOp(payload: PendingOpPayload): Promise<void> {
-    if (!this.vaultKey) throw new Error("Vault is locked");
     const itemId = payload.kind === "upsert" ? payload.item.id : payload.itemId;
-    const aad = new TextEncoder().encode(`${ENVELOPE_VERSION}:pending-op:${itemId}`);
-    const pt = new TextEncoder().encode(JSON.stringify(payload));
-    try {
-      const { nonce_b64, ciphertext_b64 } = await encryptAesGcm(this.vaultKey, pt, aad);
-      await this.withPendingOpsLock(async () => {
-        const list = (await this.loadEncryptedPendingOps()).filter((op) => op.itemId !== itemId);
-        list.push({ itemId, nonce_b64, ciphertext_b64 });
-        await chrome.storage.local.set({ [PENDING_OPS_KEY]: list });
-      });
-    } finally {
-      pt.fill(0);
-    }
+    const { nonce_b64, ciphertext_b64 } = this.session.sealPending(itemId, JSON.stringify(payload));
+    await this.withPendingOpsLock(async () => {
+      const list = (await this.loadEncryptedPendingOps()).filter((op) => op.itemId !== itemId);
+      list.push({ itemId, nonce_b64, ciphertext_b64 });
+      await chrome.storage.local.set({ [PENDING_OPS_KEY]: list });
+    });
+    this.mirror(this.session.stage(itemId, payload.kind === "upsert" ? payload.item : null));
+  }
+
+  private openPendingOp(encOp: EncryptedPendingOp): PendingOpPayload {
+    return JSON.parse(this.session.openPending(encOp.itemId, encOp.nonce_b64, encOp.ciphertext_b64)) as PendingOpPayload;
   }
 
   /** Flushes encrypted offline mutations to the Worker, auto-resolving 409 conflicts. */
   async flushPendingOps(): Promise<number> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.cache.serverOrigin || !this.token) return 0;
+    if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token) return 0;
     const queue = await this.withPendingOpsLock(() => this.loadEncryptedPendingOps());
     if (queue.length === 0) return 0;
 
@@ -636,15 +523,9 @@ export class ExtensionVaultStore {
 
     for (const encOp of queue) {
       const key = `${encOp.itemId}:${encOp.nonce_b64}`;
-      const aad = new TextEncoder().encode(`${ENVELOPE_VERSION}:pending-op:${encOp.itemId}`);
       let payload: PendingOpPayload;
       try {
-        const pt = await decryptAesGcm(this.vaultKey, encOp.nonce_b64, encOp.ciphertext_b64, aad);
-        try {
-          payload = JSON.parse(new TextDecoder().decode(pt)) as PendingOpPayload;
-        } finally {
-          pt.fill(0);
-        }
+        payload = this.openPendingOp(encOp);
       } catch {
         // Corrupt/unreadable entry — remove rather than wedging the queue forever.
         doneKeys.add(key);
@@ -684,54 +565,43 @@ export class ExtensionVaultStore {
     return flushed;
   }
 
+  /** PUTs an envelope at the session's next revision and commits it once the server accepts it. */
+  private async putAndCommit(api: WorkerApiClient, item: VaultItem | null, itemId: string, nowIso: string): Promise<void> {
+    const { encrypted: enc, expected_revision } = item
+      ? this.session.encryptItem(item, nowIso)
+      : this.session.encryptTombstone(itemId, nowIso);
+    await api.putItem(itemId, {
+      expected_revision,
+      item_revision: enc.revision,
+      version: enc.version,
+      nonce_b64: enc.nonce_b64,
+      ciphertext_b64: enc.ciphertext_b64,
+      deleted: enc.deleted,
+      updated_at: enc.updated_at,
+    });
+    this.mirror(this.session.commit(enc, item));
+    this.cache.encryptedItems[itemId] = enc;
+    await this.persistEncryptedItems([enc]);
+  }
+
   private async pushOpWithConflictRetry(api: WorkerApiClient, op: PendingOpPayload): Promise<void> {
-    if (!this.vaultKey) throw new Error("Vault is locked");
     const tryPush = async (attempt: number): Promise<void> => {
       const itemId = op.kind === "upsert" ? op.item.id : op.itemId;
-      const expectedRev = this.revisions.get(itemId) ?? 0;
-      const nextRev = expectedRev + 1;
       const nowIso = new Date().toISOString();
       try {
         if (op.kind === "upsert") {
-          const item = { ...op.item, updated_at: nowIso };
-          const enc = await encryptItem(this.vaultKey!, item, nextRev, nowIso);
-          const res = await api.putItem(item.id, {
-            expected_revision: expectedRev,
-            item_revision: nextRev,
-            version: enc.version,
-            nonce_b64: enc.nonce_b64,
-            ciphertext_b64: enc.ciphertext_b64,
-            deleted: false,
-            updated_at: nowIso,
-          });
-          this.cache.encryptedItems[item.id] = enc;
-          this.revisions.set(item.id, res.item_revision);
-          this.decryptedItems.set(item.id, item);
-          this.indexItemForDomain(item);
-          await this.persistEncryptedItems([enc]);
+          await this.putAndCommit(api, { ...op.item, updated_at: nowIso }, itemId, nowIso);
         } else {
-          const enc = await encryptTombstone(this.vaultKey!, itemId, nextRev, op.deletedAt);
-          const res = await api.putItem(itemId, {
-            expected_revision: expectedRev,
-            item_revision: nextRev,
-            version: enc.version,
-            nonce_b64: enc.nonce_b64,
-            ciphertext_b64: enc.ciphertext_b64,
-            deleted: true,
-            updated_at: op.deletedAt,
-          });
-          this.cache.encryptedItems[itemId] = enc;
-          this.revisions.set(itemId, res.item_revision);
-          this.decryptedItems.delete(itemId);
-          this.unindexItemForDomain(itemId);
-          await this.persistEncryptedItems([enc]);
+          await this.putAndCommit(api, null, itemId, op.deletedAt);
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 409 && attempt < 2) {
           // Pull latest state, check if server tombstoned our item -> fork conflict copy, else retry at new revision.
           const pull = await api.syncPull(this.cache.lastSyncSeq);
           await this.applyPull(pull);
-          if (op.kind === "upsert" && this.cache.encryptedItems[itemId]?.deleted) {
+          const { tombstoned } = this.session.revision(itemId);
+          if (op.kind === "upsert" && tombstoned) {
+            this.mirror(this.session.unstage(itemId));
             const copy: VaultItem = {
               ...op.item,
               id: crypto.randomUUID(),
@@ -740,19 +610,17 @@ export class ExtensionVaultStore {
             op = { kind: "upsert", item: copy };
           } else if (op.kind === "upsert") {
             // Preserve the server's password in password_history if it diverged from our offline edit.
-            const serverItem = this.decryptedItems.get(itemId);
-            if (
-              serverItem?.password &&
-              serverItem.password.length > 0 &&
-              serverItem.password !== (op.item.password ?? "")
-            ) {
-              const history = [...(op.item.password_history ?? serverItem.password_history ?? [])];
-              if (!history.some((h) => h.password === serverItem.password)) {
-                history.unshift({ password: serverItem.password, changed_at: nowIso });
+            const serverItem = this.session.serverItem(itemId);
+            const serverPassword = serverItem?.password;
+            if (serverPassword && serverPassword !== (op.item.password ?? "")) {
+              const history = [...(op.item.password_history ?? serverItem?.password_history ?? [])];
+              if (!history.some((h) => h.password === serverPassword)) {
+                history.unshift({ password: serverPassword, changed_at: nowIso });
               }
               op = { kind: "upsert", item: { ...op.item, password_history: history.slice(0, 20) } };
             }
-          } else if (op.kind === "delete" && this.cache.encryptedItems[itemId]?.deleted) {
+          } else if (op.kind === "delete" && tombstoned) {
+            this.mirror(this.session.unstage(itemId));
             return; // Already deleted on server.
           }
           return tryPush(attempt + 1);
@@ -764,11 +632,9 @@ export class ExtensionVaultStore {
   }
 
   async saveItem(item: VaultItem): Promise<{ queued?: boolean }> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.cache.serverOrigin || !this.token) {
+    if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token) {
       throw new Error("Vault is locked");
     }
-    const expectedRev = this.revisions.get(item.id) ?? 0;
-    const nextRev = expectedRev + 1;
     const nowIso = new Date().toISOString();
 
     // Automatically record previous password into password_history when password changes.
@@ -786,31 +652,13 @@ export class ExtensionVaultStore {
     }
 
     item.updated_at = nowIso;
-
-    const enc = await encryptItem(this.vaultKey, item, nextRev, nowIso);
     const api = new WorkerApiClient(this.cache.serverOrigin, this.token);
     try {
-      const res = await api.putItem(item.id, {
-        expected_revision: expectedRev,
-        item_revision: nextRev,
-        version: enc.version,
-        nonce_b64: enc.nonce_b64,
-        ciphertext_b64: enc.ciphertext_b64,
-        deleted: false,
-        updated_at: nowIso,
-      });
-
-      this.cache.encryptedItems[item.id] = enc;
-      this.revisions.set(item.id, res.item_revision);
-      this.decryptedItems.set(item.id, item);
-      this.indexItemForDomain(item);
-      await this.persistEncryptedItems([enc]);
+      await this.putAndCommit(api, item, item.id, nowIso);
       return { queued: false };
     } catch (err) {
       if (isOfflineOrTransientError(err)) {
         await this.enqueuePendingOp({ kind: "upsert", item });
-        this.decryptedItems.set(item.id, item);
-        this.indexItemForDomain(item);
         if (err instanceof ApiError && err.status === 401) {
           await this.lock();
         }
@@ -871,7 +719,7 @@ export class ExtensionVaultStore {
     mimeType: string,
     bytes: Uint8Array,
   ): Promise<AttachmentMeta> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.cache.serverOrigin || !this.token) {
+    if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token) {
       throw new Error("Vault is locked");
     }
     const item = this.decryptedItems.get(itemId);
@@ -881,12 +729,7 @@ export class ExtensionVaultStore {
     }
     const attId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-    const { nonce_b64, ciphertext_b64 } = await encryptAttachment(
-      this.vaultKey,
-      attId,
-      itemId,
-      bytes,
-    );
+    const { nonce_b64, ciphertext_b64 } = this.session.encryptAttachment(attId, itemId, bytes);
     const api = new WorkerApiClient(this.cache.serverOrigin, this.token);
     await api.putAttachment(attId, {
       item_id: itemId,
@@ -909,7 +752,7 @@ export class ExtensionVaultStore {
   }
 
   async downloadAttachment(itemId: string, attId: string): Promise<Uint8Array> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.cache.serverOrigin || !this.token) {
+    if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token) {
       throw new Error("Vault is locked");
     }
     const api = new WorkerApiClient(this.cache.serverOrigin, this.token);
@@ -920,11 +763,11 @@ export class ExtensionVaultStore {
     if (row.id !== attId || row.item_id !== itemId) {
       throw new Error("Attachment metadata mismatch");
     }
-    return decryptAttachment(this.vaultKey, attId, itemId, row.nonce_b64, row.ciphertext_b64);
+    return this.session.decryptAttachment(attId, itemId, row.nonce_b64, row.ciphertext_b64);
   }
 
   async removeAttachment(itemId: string, attId: string): Promise<void> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.cache.serverOrigin || !this.token) {
+    if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token) {
       throw new Error("Vault is locked");
     }
     const item = this.decryptedItems.get(itemId);
@@ -944,17 +787,13 @@ export class ExtensionVaultStore {
     token: string,
   ): Promise<void> {
     const serverOrigin = normalizeServerOrigin(rawServerUrl);
-    const vaultKey = base64ToBytes(vaultKeyB64);
-    if (vaultKey.length !== 32) throw new Error("Invalid vault key from native host");
+    if (base64ToBytes(vaultKeyB64).length !== 32) throw new Error("Invalid vault key from native host");
     if (this.cache.serverOrigin && this.cache.serverOrigin !== serverOrigin) {
       await this.clearPersistedItems();
       this.cache = { ...EMPTY_CACHE, lockTimeoutMinutes: this.cache.lockTimeoutMinutes };
-      this.decryptedItems.clear();
-      this.domainIndex.clear();
-      this.specialRuleIds.clear();
-      this.revisions.clear();
     }
-    this.vaultKey = vaultKey;
+    this.resetUnlocked();
+    this.vaultKeyB64 = vaultKeyB64;
     this.token = token;
     this.unlockedAt = Date.now();
     this.cache.serverOrigin = serverOrigin;
@@ -965,21 +804,14 @@ export class ExtensionVaultStore {
   }
 
   async setupPin(pin: string, persistAcrossRestart: boolean): Promise<void> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.token) {
+    if (!this.isUnlocked() || !this.vaultKeyB64 || !this.token) {
       throw new Error("Unlock vault before setting up a PIN");
     }
     if (persistAcrossRestart && pin.trim().length < 6) {
       throw new Error("Persisted PIN must be at least 6 characters");
     }
-    const secretBytes = new TextEncoder().encode(
-      JSON.stringify({ vaultKeyB64: bytesToBase64(this.vaultKey), token: this.token }),
-    );
-    let blob: PinWrappedKey;
-    try {
-      blob = await wrapPinPayload(secretBytes, pin);
-    } finally {
-      secretBytes.fill(0);
-    }
+    const secret = JSON.stringify({ vaultKeyB64: this.vaultKeyB64, token: this.token });
+    const blob: PinWrappedKey = pinWrap(bytesToBase64(new TextEncoder().encode(secret)), pin);
     const payload = { blob, failedAttempts: 0 };
     if (persistAcrossRestart) {
       await chrome.storage.local.set({ [PIN_KEY]: payload });
@@ -1033,22 +865,16 @@ export class ExtensionVaultStore {
       await storage.set({ [PIN_KEY]: { ...rec, failedAttempts: nextFails } });
 
       try {
-        const pt = await unwrapPinPayload(pin, rec.blob);
-        let parsed: { vaultKeyB64: string; token: string };
-        try {
-          parsed = JSON.parse(new TextDecoder().decode(pt)) as {
-            vaultKeyB64: string;
-            token: string;
-          };
-        } finally {
-          pt.fill(0);
-        }
-        const vaultKey = base64ToBytes(parsed.vaultKeyB64);
-        if (vaultKey.length !== 32 || !parsed.token) {
+        const parsed = JSON.parse(new TextDecoder().decode(base64ToBytes(pinUnwrap(pin, rec.blob)))) as {
+          vaultKeyB64: string;
+          token: string;
+        };
+        if (base64ToBytes(parsed.vaultKeyB64).length !== 32 || !parsed.token) {
           throw new Error("Corrupt PIN payload");
         }
         await storage.set({ [PIN_KEY]: { ...rec, failedAttempts: 0 } });
-        this.vaultKey = vaultKey;
+        this.resetUnlocked();
+        this.vaultKeyB64 = parsed.vaultKeyB64;
         this.token = parsed.token;
         this.unlockedAt = Date.now();
         await this.persistSession();
@@ -1067,36 +893,16 @@ export class ExtensionVaultStore {
   }
 
   async deleteItem(itemId: string): Promise<void> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.cache.serverOrigin || !this.token) {
+    if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token) {
       throw new Error("Vault is locked");
     }
-    const expectedRev = this.revisions.get(itemId) ?? 0;
-    const nextRev = expectedRev + 1;
     const nowIso = new Date().toISOString();
-
-    const enc = await encryptTombstone(this.vaultKey, itemId, nextRev, nowIso);
     const api = new WorkerApiClient(this.cache.serverOrigin, this.token);
     try {
-      const res = await api.putItem(itemId, {
-        expected_revision: expectedRev,
-        item_revision: nextRev,
-        version: enc.version,
-        nonce_b64: enc.nonce_b64,
-        ciphertext_b64: enc.ciphertext_b64,
-        deleted: true,
-        updated_at: nowIso,
-      });
-
-      this.cache.encryptedItems[itemId] = enc;
-      this.revisions.set(itemId, res.item_revision);
-      this.decryptedItems.delete(itemId);
-      this.unindexItemForDomain(itemId);
-      await this.persistEncryptedItems([enc]);
+      await this.putAndCommit(api, null, itemId, nowIso);
     } catch (err) {
       if (isOfflineOrTransientError(err)) {
         await this.enqueuePendingOp({ kind: "delete", itemId, deletedAt: nowIso });
-        this.decryptedItems.delete(itemId);
-        this.unindexItemForDomain(itemId);
         if (err instanceof ApiError && err.status === 401) {
           await this.lock();
         }
@@ -1129,38 +935,27 @@ export class ExtensionVaultStore {
   }
 
   async rotateMasterPassword(currentPassword: string, newPassword: string, totpCode?: string): Promise<void> {
-    if (!this.isUnlocked() || !this.vaultKey || !this.cache.serverOrigin || !this.token || !this.cache.pinnedKdf) {
+    if (!this.isUnlocked() || !this.vaultKeyB64 || !this.cache.serverOrigin || !this.token || !this.cache.pinnedKdf) {
       throw new Error("Vault is locked");
     }
     if (newPassword.length < 12) throw new Error("New master password must be at least 12 characters");
-    const curMaster = await deriveMasterKey(currentPassword, this.cache.pinnedKdf);
-    const { authKey: curAuth } = await splitMasterKey(curMaster);
-    curMaster.fill(0);
-
-    const newKdf = createDefaultKdfParams();
-    const newMaster = await deriveMasterKey(newPassword, newKdf);
-    const { authKey: newAuth, wrapKey: newWrap } = await splitMasterKey(newMaster);
-    newMaster.fill(0);
-    try {
-      const wrapped = await wrapVaultKey(newWrap, this.vaultKey);
-      await new WorkerApiClient(this.cache.serverOrigin, this.token).rotateMaster({
-        current_auth_key_b64: bytesToBase64(curAuth),
-        totp_code: totpCode || undefined,
-        new_kdf: newKdf,
-        new_wrapped_vault_key: wrapped,
-        new_auth_key_b64: bytesToBase64(newAuth),
-      });
-      this.cache.pinnedKdf = newKdf;
-      if (this.cache.metadata) {
-        this.cache.metadata = { ...this.cache.metadata, kdf: newKdf, wrapped_vault_key: wrapped };
-      }
-      await this.persistMeta();
-      await this.clearPin();
-    } finally {
-      curAuth.fill(0);
-      newAuth.fill(0);
-      newWrap.fill(0);
+    const curAuth = splitMasterKey(deriveMasterKey(currentPassword, this.cache.pinnedKdf)).auth_key_b64;
+    const newKdf = defaultKdf();
+    const next = splitMasterKey(deriveMasterKey(newPassword, newKdf));
+    const wrapped = wrapVaultKey(next.wrap_key_b64, this.vaultKeyB64);
+    await new WorkerApiClient(this.cache.serverOrigin, this.token).rotateMaster({
+      current_auth_key_b64: curAuth,
+      totp_code: totpCode || undefined,
+      new_kdf: newKdf,
+      new_wrapped_vault_key: wrapped,
+      new_auth_key_b64: next.auth_key_b64,
+    });
+    this.cache.pinnedKdf = newKdf;
+    if (this.cache.metadata) {
+      this.cache.metadata = { ...this.cache.metadata, kdf: newKdf, wrapped_vault_key: wrapped };
     }
+    await this.persistMeta();
+    await this.clearPin();
   }
 
   async updateVaultTotp(
@@ -1172,95 +967,39 @@ export class ExtensionVaultStore {
     if (!this.isUnlocked() || !this.cache.serverOrigin || !this.token || !this.cache.pinnedKdf) {
       throw new Error("Vault is locked");
     }
-    const curMaster = await deriveMasterKey(currentPassword, this.cache.pinnedKdf);
-    const { authKey: curAuth } = await splitMasterKey(curMaster);
-    curMaster.fill(0);
-    try {
-      const res = await new WorkerApiClient(this.cache.serverOrigin, this.token).updateTotp({
-        current_auth_key_b64: bytesToBase64(curAuth),
-        totp_secret_b32: totpSecretB32,
-        totp_code: totpCode || undefined,
-        current_totp_code: currentTotpCode || undefined,
-      });
-      return res.totp_required;
-    } finally {
-      curAuth.fill(0);
-    }
+    const res = await new WorkerApiClient(this.cache.serverOrigin, this.token).updateTotp({
+      current_auth_key_b64: splitMasterKey(deriveMasterKey(currentPassword, this.cache.pinnedKdf)).auth_key_b64,
+      totp_secret_b32: totpSecretB32,
+      totp_code: totpCode || undefined,
+      current_totp_code: currentTotpCode || undefined,
+    });
+    return res.totp_required;
   }
 
   findPasskeysForRp(
     rpId: string,
     allowCredentialIds?: string[],
   ): Array<{ item: VaultItem; passkey: PasskeyRecord }> {
-    const rpLc = rpId.toLowerCase();
-    const allowSet = allowCredentialIds?.length ? new Set(allowCredentialIds) : null;
-    const matches: Array<{ item: VaultItem; passkey: PasskeyRecord }> = [];
-    for (const item of this.decryptedItems.values()) {
-      if (item.trashed_at) continue;
-      for (const pk of item.passkeys ?? []) {
-        if (pk.rp_id.toLowerCase() !== rpLc) continue;
-        if (allowSet && !allowSet.has(pk.credential_id)) continue;
-        matches.push({ item, passkey: pk });
-      }
-    }
-    matches.sort((a, b) => {
-      if (b.item.preferred_for_domain !== a.item.preferred_for_domain) {
-        return Number(b.item.preferred_for_domain) - Number(a.item.preferred_for_domain);
-      }
-      return Number(b.item.favorite) - Number(a.item.favorite);
+    if (!this.vault) return [];
+    return this.session.passkeys(rpId, allowCredentialIds ?? []).flatMap(({ item_id, credential_id }) => {
+      const item = this.decryptedItems.get(item_id);
+      const passkey = item?.passkeys?.find((pk) => pk.credential_id === credential_id);
+      return item && passkey ? [{ item, passkey }] : [];
     });
-    return matches;
   }
 
+  /** Opens the Rust session from the cached envelopes, then re-applies queued offline edits. */
   private async rebuildDecryptedIndex(): Promise<void> {
     this.decryptedItems.clear();
-    this.domainIndex.clear();
-    this.specialRuleIds.clear();
-    this.revisions.clear();
-    if (!this.vaultKey) return;
-
-    const allEnc = Object.values(this.cache.encryptedItems);
-    for (let i = 0; i < allEnc.length; i += DECRYPT_BATCH_SIZE) {
-      const batch = allEnc.slice(i, i + DECRYPT_BATCH_SIZE);
-      const settled = await Promise.all(
-        batch.map(async (enc) => {
-          try {
-            const entry = await decryptEntry(this.vaultKey!, enc);
-            return { enc, entry };
-          } catch {
-            return null;
-          }
-        }),
-      );
-      for (const res of settled) {
-        if (!res) continue;
-        this.revisions.set(res.enc.id, res.enc.revision);
-        if (res.entry.kind === "item") {
-          this.decryptedItems.set(res.enc.id, res.entry.item);
-          this.indexItemForDomain(res.entry.item);
-        }
-      }
-    }
-
-    // Overlay queued offline mutations so MV3 service-worker restarts never hide uncommitted edits.
-    const pending = await this.loadEncryptedPendingOps();
-    for (const encOp of pending) {
-      const aad = new TextEncoder().encode(`${ENVELOPE_VERSION}:pending-op:${encOp.itemId}`);
+    this.vault?.close();
+    this.vault = null;
+    if (!this.vaultKeyB64) return;
+    this.vault = new VaultSession(this.vaultKeyB64);
+    this.mirror(this.session.load(Object.values(this.cache.encryptedItems), this.cache.lastSyncSeq).changes);
+    for (const encOp of await this.loadEncryptedPendingOps()) {
       try {
-        const pt = await decryptAesGcm(this.vaultKey, encOp.nonce_b64, encOp.ciphertext_b64, aad);
-        let payload: PendingOpPayload;
-        try {
-          payload = JSON.parse(new TextDecoder().decode(pt)) as PendingOpPayload;
-        } finally {
-          pt.fill(0);
-        }
-        if (payload.kind === "upsert") {
-          this.decryptedItems.set(payload.item.id, payload.item);
-          this.indexItemForDomain(payload.item);
-        } else {
-          this.decryptedItems.delete(payload.itemId);
-          this.unindexItemForDomain(payload.itemId);
-        }
+        const payload = this.openPendingOp(encOp);
+        this.mirror(this.session.stage(encOp.itemId, payload.kind === "upsert" ? payload.item : null));
       } catch {
         // Ignore unreadable entries; flushPendingOps will prune them.
       }

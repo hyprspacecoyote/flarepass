@@ -7,6 +7,10 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -25,9 +29,16 @@ use crate::model::domain::{
     normalize_host, normalize_host_with_port, site_group_key,
 };
 use crate::model::{TotpConfig, UriRule, VaultItem, search_items_with_trashed};
+use crate::session::VaultSession;
+use crate::sync::SyncPullResponse;
 use crate::totp::{decode_base32_lenient, generate_totp_at, parse_otpauth_uri};
 
 const VAULT_KEY_AAD: &[u8] = b"vw-v1:vault-key";
+
+/// Unlocked vaults of this process by handle. `session_open` returns a handle that every other
+/// `session_*` request names; `session_close` drops (and so zeroizes) that session.
+static SESSIONS: Mutex<BTreeMap<u64, VaultSession>> = Mutex::new(BTreeMap::new());
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -60,6 +71,8 @@ enum Request {
         ciphertext_b64: String,
     },
     ValidateUuid { id: String },
+    HibpPrefix { password: String },
+    HibpCount { body: String, suffix: String },
     // ---- TOTP ---------------------------------------------------------------------------
     TotpGenerate { config: TotpConfig, unix_seconds: u64, rollover_threshold: u64 },
     TotpParseUri { uri: String },
@@ -84,6 +97,39 @@ enum Request {
     ImportOnepassword { json: String, now: String },
     ImportCsv { csv: String, now: String },
     MergeEnte { items: Vec<VaultItem>, text: String, now: String },
+    // ---- the unlocked vault (stateful) ---------------------------------------------------
+    SessionOpen { vault_key_b64: String },
+    SessionClose {},
+    SessionLoad { entries: Vec<EncryptedItem>, last_sync_seq: u64 },
+    SessionApplyPull { pull: SyncPullResponse },
+    SessionEncryptItem { item: VaultItem, updated_at: String },
+    SessionEncryptTombstone { item_id: String, deleted_at: String },
+    SessionCommit { encrypted: EncryptedItem, item: Option<VaultItem> },
+    SessionStage { item_id: String, item: Option<VaultItem> },
+    SessionUnstage { item_id: String },
+    SessionSealPending { item_id: String, payload: String },
+    SessionOpenPending { item_id: String, nonce_b64: String, ciphertext_b64: String },
+    SessionEncryptAttachment { att_id: String, item_id: String, plaintext_b64: String },
+    SessionDecryptAttachment { att_id: String, item_id: String, nonce_b64: String, ciphertext_b64: String },
+    SessionMatch {
+        url: String,
+        #[serde(default)]
+        never_fill: Vec<String>,
+    },
+    SessionSearch {
+        query: String,
+        #[serde(default)]
+        include_trashed: bool,
+    },
+    SessionPasskeys {
+        rp_id: String,
+        #[serde(default)]
+        allow: Vec<String>,
+    },
+    SessionRevision { item_id: String },
+    SessionServerItem { item_id: String },
+    SessionHealth {},
+    NormalizeServerOrigin { url: String },
 }
 
 #[derive(Serialize)]
@@ -97,8 +143,16 @@ struct Response {
 
 /// Runs one request and returns the JSON response line (never panics on bad input).
 pub fn call(request_json: &str) -> String {
-    let resp = match serde_json::from_str::<Request>(request_json) {
-        Ok(req) => match handle(req) {
+    // Typed in one pass (no intermediate `Value` tree: a 10,000-item load would triple memory).
+    #[derive(Deserialize)]
+    struct Handle {
+        handle: Option<u64>,
+    }
+    let bytes = request_json.as_bytes();
+    let parsed = crate::json::from_slice::<Request>(bytes)
+        .and_then(|req| Ok((req, crate::json::from_slice::<Handle>(bytes)?.handle)));
+    let resp = match parsed {
+        Ok((req, session)) => match handle(req, session) {
             Ok(result) => Response { ok: true, result: Some(result), error: None },
             Err(e) => Response { ok: false, result: None, error: Some(e) },
         },
@@ -134,8 +188,100 @@ fn ids(items: &[&VaultItem]) -> Value {
     json!({ "ids": items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>() })
 }
 
-fn handle(req: Request) -> R {
+fn sessions() -> Result<std::sync::MutexGuard<'static, BTreeMap<u64, VaultSession>>, String> {
+    SESSIONS.lock().map_err(|_| "session lock poisoned".to_string())
+}
+
+fn with_session<T>(session: Option<u64>, f: impl FnOnce(&mut VaultSession) -> Result<T, String>) -> Result<T, String> {
+    let mut all = sessions()?;
+    f(session.and_then(|h| all.get_mut(&h)).ok_or_else(|| "vault is locked".to_string())?)
+}
+
+fn handle(req: Request, session: Option<u64>) -> R {
     match req {
+        Request::SessionOpen { vault_key_b64 } => {
+            let key = key32(&vault_key_b64)?;
+            let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+            sessions()?.insert(handle, VaultSession::new(*key));
+            Ok(json!({ "handle": handle }))
+        }
+        Request::SessionClose {} => {
+            // Dropping the session zeroizes the key (UnlockedKeys is ZeroizeOnDrop).
+            if let Some(h) = session {
+                sessions()?.remove(&h);
+            }
+            Ok(json!({}))
+        }
+        Request::SessionLoad { entries, last_sync_seq } => with_session(session, |s| {
+            let (changes, failed) = s.load(&entries, last_sync_seq);
+            Ok(json!({ "changes": changes, "failed": failed }))
+        }),
+        Request::SessionApplyPull { pull } => with_session(session, |s| {
+            let changes = s.apply_pull(&pull).map_err(err)?;
+            Ok(json!({ "changes": changes, "latest_sync_seq": s.last_sync_seq() }))
+        }),
+        Request::SessionEncryptItem { item, updated_at } => with_session(session, |s| {
+            let expected = s.revision(&item.id);
+            let enc = s.keys().encrypt_item(&item, expected + 1, updated_at).map_err(err)?;
+            Ok(json!({ "encrypted": enc, "expected_revision": expected }))
+        }),
+        Request::SessionEncryptTombstone { item_id, deleted_at } => with_session(session, |s| {
+            let expected = s.revision(&item_id);
+            let enc = s.keys().encrypt_tombstone(&item_id, expected + 1, deleted_at).map_err(err)?;
+            Ok(json!({ "encrypted": enc, "expected_revision": expected }))
+        }),
+        Request::SessionCommit { encrypted, item } => {
+            with_session(session, |s| Ok(json!({ "changes": s.commit(&encrypted, item).map_err(err)? })))
+        }
+        Request::SessionStage { item_id, item } => with_session(session, |s| Ok(json!({ "changes": s.stage(&item_id, item) }))),
+        Request::SessionUnstage { item_id } => with_session(session, |s| Ok(json!({ "changes": s.unstage(&item_id) }))),
+        Request::SessionSealPending { item_id, payload } => with_session(session, |s| {
+            let (nonce_b64, ciphertext_b64) = s.seal_pending(&item_id, payload.as_bytes()).map_err(err)?;
+            Ok(json!({ "nonce_b64": nonce_b64, "ciphertext_b64": ciphertext_b64 }))
+        }),
+        Request::SessionOpenPending { item_id, nonce_b64, ciphertext_b64 } => with_session(session, |s| {
+            let pt = Zeroizing::new(s.open_pending(&item_id, &nonce_b64, &ciphertext_b64).map_err(err)?);
+            Ok(json!({ "payload": String::from_utf8(pt.to_vec()).map_err(err)? }))
+        }),
+        Request::SessionEncryptAttachment { att_id, item_id, plaintext_b64 } => with_session(session, |s| {
+            let pt = Zeroizing::new(B64.decode(plaintext_b64).map_err(err)?);
+            let (nonce_b64, ciphertext_b64) = s.keys().encrypt_attachment(&att_id, &item_id, &pt).map_err(err)?;
+            Ok(json!({ "nonce_b64": nonce_b64, "ciphertext_b64": ciphertext_b64 }))
+        }),
+        Request::SessionDecryptAttachment { att_id, item_id, nonce_b64, ciphertext_b64 } => with_session(session, |s| {
+            let pt = s.keys().decrypt_attachment(&att_id, &item_id, &nonce_b64, &ciphertext_b64).map_err(err)?;
+            Ok(json!({ "plaintext_b64": B64.encode(&*pt) }))
+        }),
+        Request::SessionMatch { url, never_fill } => with_session(session, |s| Ok(ids(&s.match_url(&url, &never_fill)))),
+        Request::SessionSearch { query, include_trashed } => {
+            with_session(session, |s| Ok(ids(&s.search(&query, include_trashed))))
+        }
+        Request::SessionPasskeys { rp_id, allow } => with_session(session, |s| {
+            let found: Vec<Value> = s
+                .passkeys_for_rp(&rp_id, &allow)
+                .into_iter()
+                .map(|(item, pk)| json!({ "item_id": item.id, "credential_id": pk.credential_id }))
+                .collect();
+            Ok(json!({ "matches": found }))
+        }),
+        Request::SessionHealth {} => with_session(session, |s| {
+            let logins: Vec<VaultItem> = s.items().cloned().collect();
+            let report = crate::model::organize::analyze_vault_health(&logins);
+            let total = logins.iter().filter(|i| !i.is_trashed() && i.item_type == crate::model::ItemType::Login).count();
+            Ok(json!({
+                "total_logins": total,
+                "weak_ids": report.weak_password_ids,
+                "reused_groups": report.reused_password_groups,
+                "no_2fa_ids": report.no_2fa_ids,
+            }))
+        }),
+        Request::SessionServerItem { item_id } => with_session(session, |s| Ok(json!({ "item": s.server_item(&item_id) }))),
+        Request::NormalizeServerOrigin { url } => {
+            Ok(json!({ "origin": crate::model::domain::normalize_server_origin(&url).map_err(err)? }))
+        }
+        Request::SessionRevision { item_id } => with_session(session, |s| {
+            Ok(json!({ "revision": s.revision(&item_id), "tombstoned": s.is_tombstoned(&item_id) }))
+        }),
         Request::DefaultKdf {} => Ok(json!({ "kdf": KdfParams::default_secure().map_err(err)? })),
         Request::ValidateKdf { kdf } => kdf.validate().map(|_| json!({})).map_err(err),
         Request::KdfNoDowngrade { pinned, incoming } => {
@@ -226,6 +372,13 @@ fn handle(req: Request) -> R {
                 .map_err(err)?;
             Ok(json!({ "plaintext_b64": B64.encode(&*pt) }))
         }
+        Request::HibpPrefix { password } => {
+            let (prefix, suffix) = crate::health::hibp_sha1_prefix_and_suffix(&password);
+            Ok(json!({ "prefix": prefix, "suffix": suffix }))
+        }
+        Request::HibpCount { body, suffix } => {
+            Ok(json!({ "count": crate::health::parse_hibp_range_response(&body, &suffix) }))
+        }
         Request::ValidateUuid { id } => validate_uuid(&id).map(|_| json!({})).map_err(err),
         Request::TotpGenerate { config, unix_seconds, rollover_threshold } => {
             let res = generate_totp_at(&config, unix_seconds).map_err(err)?;
@@ -265,11 +418,11 @@ fn handle(req: Request) -> R {
         }
         Request::GeneratePassword { opts } => {
             let g = generate_password(&opts).map_err(err)?;
-            Ok(json!({ "value": g.value, "entropy_bits": g.entropy_bits, "score": g.score }))
+            Ok(json!({ "value": g.value, "entropy_bits": g.entropy_bits }))
         }
         Request::GeneratePassphrase { opts } => {
             let g = generate_passphrase(&opts).map_err(err)?;
-            Ok(json!({ "value": g.value, "entropy_bits": g.entropy_bits, "score": g.score }))
+            Ok(json!({ "value": g.value, "entropy_bits": g.entropy_bits }))
         }
         Request::ImportBitwarden { json, now } => {
             let r = import_bitwarden_json(&json, &now).map_err(err)?;

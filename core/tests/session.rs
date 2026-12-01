@@ -1,0 +1,115 @@
+//! The unlocked-vault session every non-Rust client drives through `bridge::call`.
+use flarepass_core::bridge::call;
+use flarepass_core::model::domain::match_items_for_url_with_rules;
+use flarepass_core::session::VaultSession;
+use flarepass_core::sync::SyncPullResponse;
+use flarepass_core::{UnlockedKeys, UriMatchMode, UriRule, VaultItem};
+use serde_json::{Value, json};
+
+const KEY: [u8; 32] = [7; 32];
+const NONE: &[String] = &[];
+
+fn item(id: &str, domain: &str) -> VaultItem {
+    let mut it = VaultItem::new_login(format!("item {id}"), "2026-12-01T00:00:00Z");
+    it.id = id.to_string();
+    it.domains = vec![domain.to_string()];
+    it
+}
+
+fn id(n: u8) -> String {
+    format!("{n:08x}-0000-4000-8000-000000000000")
+}
+
+fn keys() -> UnlockedKeys {
+    UnlockedKeys::from_parts([0; 32], KEY)
+}
+
+#[test]
+fn queued_offline_delete_does_not_turn_a_later_server_edit_into_a_resurrection() {
+    let mut s = VaultSession::new(KEY);
+    let a = item(&id(1), "github.com");
+    let rev1 = keys().encrypt_item(&a, 1, "t1").unwrap();
+    s.apply_pull(&SyncPullResponse { latest_sync_seq: 1, items: vec![rev1] }).unwrap();
+
+    // Deleted offline: hidden locally, but the server still has it live.
+    s.stage(&a.id, None);
+    assert!(s.get(&a.id).is_none());
+    assert!(s.match_url("https://github.com/login", NONE).is_empty());
+
+    // Another device edits it; that pull is legitimate, not a resurrection.
+    let rev2 = keys().encrypt_item(&a, 2, "t2").unwrap();
+    s.apply_pull(&SyncPullResponse { latest_sync_seq: 2, items: vec![rev2] }).unwrap();
+    assert!(s.get(&a.id).is_none(), "the queued delete still wins locally until it is committed");
+    assert_eq!(s.server_item(&a.id).map(|i| i.id.as_str()), Some(a.id.as_str()));
+
+    // The server's tombstone makes the id terminal.
+    let tomb = keys().encrypt_tombstone(&a.id, 3, "t3").unwrap();
+    s.commit(&tomb, None).unwrap();
+    assert!(s.is_tombstoned(&a.id));
+    let rev4 = keys().encrypt_item(&a, 4, "t4").unwrap();
+    assert!(s.apply_pull(&SyncPullResponse { latest_sync_seq: 3, items: vec![rev4] }).is_err());
+}
+
+#[test]
+fn commit_rejects_an_envelope_that_does_not_match_the_item() {
+    let mut s = VaultSession::new(KEY);
+    let a = item(&id(1), "github.com");
+    let enc = keys().encrypt_item(&a, 1, "t").unwrap();
+    assert!(s.commit(&enc, Some(item(&id(2), "github.com"))).is_err());
+    assert!(s.commit(&enc, None).is_err(), "a live envelope cannot be committed as a delete");
+    assert!(s.commit(&enc, Some(a)).is_ok());
+}
+
+#[test]
+fn indexed_matching_equals_the_stateless_matcher() {
+    let mut s = VaultSession::new(KEY);
+    let mut items = vec![
+        item(&id(1), "github.com"),
+        item(&id(2), "gist.github.com"),
+        item(&id(3), "192.168.1.50"),
+        item(&id(4), "evil.github.io"),
+        item(&id(5), "alice.github.io"),
+    ];
+    items[2].uris = vec![UriRule { uri: "http://192.168.1.50:8096".into(), match_mode: UriMatchMode::Host }];
+    items[3].uris = vec![UriRule { uri: "^https://money\\.x\\.com/".into(), match_mode: UriMatchMode::Regex }];
+    for it in &items {
+        s.stage(&it.id, Some(it.clone()));
+    }
+    for url in [
+        "https://github.com/login",
+        "https://gist.github.com/x",
+        "http://192.168.1.50:8096/web",
+        "http://192.168.1.50:9000/web",
+        "https://money.x.com/pay",
+        "https://alice.github.io/",
+        "https://bob.github.io/",
+        "http://github.com/login",
+    ] {
+        let got: Vec<&str> = s.match_url(url, NONE).iter().map(|i| i.id.as_str()).collect();
+        let want: Vec<&str> = match_items_for_url_with_rules(&items, url, NONE).iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(got, want, "{url}");
+    }
+}
+
+#[test]
+fn bridge_sessions_are_independent_and_closing_forgets_the_key() {
+    let open = |k: [u8; 32]| -> u64 {
+        let r: Value = serde_json::from_str(&call(&json!({"op": "session_open", "vault_key_b64": base64(k)}).to_string())).unwrap();
+        r["result"]["handle"].as_u64().unwrap()
+    };
+    let (a, b) = (open([1; 32]), open([2; 32]));
+    assert_ne!(a, b);
+    let search = |h: u64| -> Value { serde_json::from_str(&call(&json!({"op": "session_search", "handle": h, "query": ""}).to_string())).unwrap() };
+    call(&json!({"op": "session_close", "handle": b}).to_string());
+    assert_eq!(search(a)["ok"], true);
+    assert_eq!(search(b)["ok"], false);
+    assert_eq!(search(b)["error"], "vault is locked");
+    let no_handle: Value = serde_json::from_str(&call(r#"{"op":"session_search","query":""}"#)).unwrap();
+    assert_eq!(no_handle["ok"], false);
+    call(&json!({"op": "session_close", "handle": a}).to_string());
+}
+
+fn base64(k: [u8; 32]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(k)
+}

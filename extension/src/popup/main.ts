@@ -520,19 +520,11 @@ $("btn-scan-qr").onclick = async () => {
   try {
     const cap = await sendBg<{ ok: boolean; dataUrl?: string; error?: string }>({ type: "CAPTURE_TAB_QR" });
     if (!cap.ok || !cap.dataUrl) throw new Error(cap.error || "Tab capture failed");
-    const { decodeOtpauthQrFromDataUrl } = await import("../lib/qr.js");
-    const totpCfg = await decodeOtpauthQrFromDataUrl(cap.dataUrl);
-    const now = new Date().toISOString();
-    const host = currentTabUrl ? new URL(currentTabUrl).hostname.replace(/^www\./, "") : "";
-    await sendBg({
-      type: "SAVE_ITEM",
-      item: {
-        id: crypto.randomUUID(), type: "login", title: totpCfg.issuer || host || "Scanned 2FA",
-        domains: host ? [host] : [], username: totpCfg.account, totp: totpCfg,
-        favorite: false, preferred_for_domain: false, agent_policy: "prompt", created_at: now, updated_at: now,
-      },
-    });
-    showVaultToast(`Saved 2FA for ${totpCfg.issuer || totpCfg.account || host}`);
+    const { decodeQrTextFromDataUrl } = await import("../lib/qr.js");
+    const uri = await decodeQrTextFromDataUrl(cap.dataUrl);
+    const saved = await sendBg<{ ok: boolean; label?: string; error?: string }>({ type: "SAVE_SCANNED_TOTP", uri, url: currentTabUrl });
+    if (!saved.ok) throw new Error(saved.error || "Couldn't save the 2FA code");
+    showVaultToast(`Saved 2FA for ${saved.label}`);
     await refreshItems();
   } catch (err) { showVaultToast(err instanceof Error ? err.message : String(err)); }
 };

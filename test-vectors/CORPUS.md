@@ -8,10 +8,18 @@ core. Every client must keep reproducing them.
 | `corpus-v1.jsonl.gz` | 6,010 | KDF outputs and policy, HKDF split, wrapped vault keys, item / tombstone / attachment / pending-op / PIN envelopes (including tampering), UUIDs, TOTP codes at boundary timestamps, `otpauth://` parsing, base32, host normalisation, URI rule tiers, never-fill, login ranking, WebAuthn RP IDs, search, generator entropy, Bitwarden / 1Password / CSV / Ente imports |
 | `psl-v1.tsv` | 31,528 | `site_group_key` for every rule of the Public Suffix List (2026-11-29, commit a41d764): each rule's bare suffix plus one and two labels below it, wildcard and exception rules included |
 
+## How it is enforced
+
+`extension/src/lib/differential.oracle.test.ts` replays every line of both files on all three
+builds of the single Rust core: native (`core/examples/vw_oracle.rs`), WebAssembly (what the
+extension ships) and Swift through UniFFI (`ios/Oracle`, what the iOS app links). It runs in
+`check.sh` step 3.
+
 ## Provenance
 
-Recorded at baseline `73b505f` by the `corpus recorder` suite in
-`extension/src/lib/differential.oracle.test.ts` (seed `0x434f5250`), which drove three
+Recorded at baseline `73b505f` by the `corpus recorder` suite added in commit `ddc49fb`
+(`extension/src/lib/differential.oracle.test.ts` at that commit, seed `0x434f5250`; the
+TypeScript and Swift implementations it called were deleted afterwards), which drove three
 implementations side by side:
 
 - **rust**: `flarepass-core` through `bridge::call` (`core/examples/vw_oracle.rs`)
@@ -31,7 +39,7 @@ extension, the only client that wrote them.
 ```
 
 `req` is a `bridge::call` request verbatim. `expect` is compared after the projection named
-by `cat` (see `corpus.test.ts`), with objects canonicalised: keys sorted, and `null`,
+by `cat`, with objects canonicalised: keys sorted, and `null`,
 missing and empty-array members treated alike. Errors compare by `ok: false` only, since the
 three runtimes never shared error wording. Random outputs (password generator) are pinned by
 entropy and length, never by value.

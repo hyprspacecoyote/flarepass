@@ -37,6 +37,10 @@ function isolateContentScripts(): Plugin {
 
 export default defineConfig({
   plugins: [isolateContentScripts()],
+  test: {
+    include: ["src/**/*.test.ts"],
+    setupFiles: ["src/test-setup.ts"],
+  },
   build: {
     outDir: "dist/shared",
     emptyOutDir: true,

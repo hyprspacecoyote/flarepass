@@ -74,18 +74,11 @@ public final class KeychainVaultStore: Sendable {
             .appendingPathComponent("encrypted-cache.json")
     }
 
-    public func loadCachedItems(using key: SymmetricKey) -> [VaultItem] {
-        guard let url = cacheFileURL(),
-              let data = try? Data(contentsOf: url),
-              let encrypted = try? JSONDecoder().decode([EncryptedItem].self, from: data) else {
-            return []
-        }
-        return encrypted.compactMap { enc in
-            guard let entry = try? VaultCrypto.decryptEntry(enc, vaultKey: key),
-                  case let .item(item) = entry else {
-                return nil
-            }
-            return item
-        }
+    /// Opens the unlocked vault from the App Group cache with `key` (nil when there is no cache).
+    public func openCachedVault(using key: SymmetricKey) -> UnlockedVault? {
+        let cached = cacheFileURL()
+            .flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? Core.decoder.decode([EncryptedItem].self, from: $0) } ?? []
+        return try? UnlockedVault(vaultKey: key.withUnsafeBytes { Data($0) }, cached: cached)
     }
 }

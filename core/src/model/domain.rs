@@ -12,20 +12,23 @@ const MAX_REGEX_TARGET_CHARS: usize = 512;
 /// or `http://localhost` / `http://127.0.0.1` for local dev). Rejects plaintext HTTP to remote hosts.
 pub fn normalize_server_origin(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::Input("Enter your Flarepass server address".into()));
+    }
     // Accept a bare host ("flarepass.you.workers.dev") as well as a full URL with any path.
     // A bare localhost address means a local dev server, which only speaks plain http.
     let bare_host = trimmed.split(['/', ':']).next().unwrap_or("").to_ascii_lowercase();
     let default_scheme = if bare_host == "localhost" || bare_host == "127.0.0.1" { "http" } else { "https" };
     let with_scheme = if trimmed.contains("://") { trimmed.to_string() } else { format!("{default_scheme}://{trimmed}") };
     let parsed = Url::parse(&with_scheme)
-        .map_err(|e| VaultError::Import(format!("invalid server URL: {e}")))?;
+        .map_err(|_| VaultError::Input(format!("\"{trimmed}\" is not a server address")))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| VaultError::Import("server URL missing host".into()))?;
+        .ok_or_else(|| VaultError::Input(format!("\"{trimmed}\" is not a server address")))?;
     let is_local = host == "localhost" || host == "127.0.0.1";
     if parsed.scheme() != "https" && !(is_local && parsed.scheme() == "http") {
-        return Err(VaultError::Import(
-            "server URL must use https:// (http:// is only allowed for localhost/127.0.0.1)".into(),
+        return Err(VaultError::Input(
+            "Server URL must use HTTPS (or http://localhost for local development)".into(),
         ));
     }
     Ok(parsed.origin().ascii_serialization())
@@ -350,7 +353,7 @@ pub fn group_items_by_site<'a>(items: &'a [VaultItem]) -> BTreeMap<String, Vec<&
 /// honoring per-URI match modes (`exact`, `starts_with`, `regex`, `host` w/ port, `base_domain`, `never`)
 /// and the global never-fill blocklist.
 pub fn match_items_for_url_with_rules<'a>(
-    items: &'a [VaultItem],
+    items: impl IntoIterator<Item = &'a VaultItem>,
     target_url: &str,
     never_fill_domains: &[String],
 ) -> Vec<&'a VaultItem> {
@@ -363,7 +366,7 @@ pub fn match_items_for_url_with_rules<'a>(
     let target_group = site_group_key(&target_host);
 
     let mut scored: Vec<(u8, &'a VaultItem)> = items
-        .iter()
+        .into_iter()
         .filter(|item| !item.is_trashed())
         .filter_map(|item| {
             let mut best_tier: u8 = 0;

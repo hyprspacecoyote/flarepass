@@ -2,22 +2,24 @@ import { describe, expect, it, vi } from "vitest";
 import {
   assertNoKdfDowngrade,
   bytesToBase64,
-  createVaultKeys,
-  decryptAttachment,
-  encryptAttachment,
-  encryptItem,
-  encryptTombstone,
+  callCore,
+  importGenericCsv,
+  importOnePasswordJson,
+  isValidRpIdForOrigin,
+  matchItemsForUrl,
   randomBytes,
-  validateKdfParams,
-} from "./crypto.js";
-import { matchItemsForUrl } from "./domain.js";
-import { importGenericCsv, importOnePasswordJson } from "./importers.js";
-import { isValidRpIdForOrigin } from "./webauthn.js";
+} from "./core.js";
 import { ExtensionVaultStore } from "./vault.js";
 import { isTrulyVisible } from "./autofill-security.js";
 import { buildAllowlistedBackgroundMessage, CHANNEL } from "./passkey-bridge-security.js";
 import { isValidBridgeReplyEvent } from "./passkey-main-security.js";
-import type { KdfParams, VaultItem } from "./types.js";
+import type { EncryptedItem, KdfParams, VaultItem } from "./types.js";
+
+const encryptItem = (vault_key_b64: string, item: VaultItem, revision: number, updated_at: string) =>
+  callCore<{ encrypted: EncryptedItem }>({ op: "encrypt_item", vault_key_b64, item, revision, updated_at }).encrypted;
+const encryptTombstone = (vault_key_b64: string, item_id: string, revision: number, deleted_at: string) =>
+  callCore<{ encrypted: EncryptedItem }>({ op: "encrypt_tombstone", vault_key_b64, item_id, revision, deleted_at }).encrypted;
+const validateKdfParams = (kdf: KdfParams) => callCore({ op: "validate_kdf", kdf });
 
 function installMockChromeStorage() {
   const localData: Record<string, unknown> = {};
@@ -318,14 +320,7 @@ describe("hostile web page defenses (passkey-bridge, passkey-main, autofill, IDN
 describe("hostile server & secret hygiene invariants in ExtensionVaultStore", () => {
   it("blocks intra-batch tombstone resurrection, rev 0, cross-pull replay, and zeroes vaultKey on lock", async () => {
     const { localData, sessionData } = installMockChromeStorage();
-    const fastKdf: KdfParams = {
-      algorithm: "argon2id",
-      memory_kib: 1024,
-      iterations: 1,
-      parallelism: 1,
-      salt_b64: bytesToBase64(randomBytes(32)),
-    };
-    const { keys } = await createVaultKeys("master-secret-pw", fastKdf, true);
+    const vaultKey = bytesToBase64(randomBytes(32));
 
     const store = new ExtensionVaultStore();
     // Stub fetch so unlockWithSessionMaterial's initial sync returns empty
@@ -339,15 +334,15 @@ describe("hostile server & secret hygiene invariants in ExtensionVaultStore", ()
     try {
       await store.unlockWithSessionMaterial(
         "https://vault.example.com",
-        bytesToBase64(keys.vaultKey),
+        vaultKey,
         "session-token-1234567890",
       );
 
       const idA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
       const canaryPw = "CANARY_EXT_SECRET_PW_98765";
       const itemA = makeLoginItem(idA, "Secret Bank", "bank.example.com", canaryPw);
-      const encA1 = await encryptItem(keys.vaultKey, itemA, 1, "2026-11-29T00:00:00Z");
-      const tombA2 = await encryptTombstone(keys.vaultKey, idA, 2, "2026-11-29T00:01:00Z");
+      const encA1 = encryptItem(vaultKey, itemA, 1, "2026-11-29T00:00:00Z");
+      const tombA2 = encryptTombstone(vaultKey, idA, 2, "2026-11-29T00:01:00Z");
 
       // 1. Intra-batch tombstone resurrection rejected atomically
       await expect(
@@ -356,7 +351,7 @@ describe("hostile server & secret hygiene invariants in ExtensionVaultStore", ()
       expect(store.getItems()).toHaveLength(0);
 
       // 2. Revision 0 rejected
-      const encRev0 = await encryptItem(keys.vaultKey, itemA, 0, "2026-11-29T00:00:00Z");
+      const encRev0 = encryptItem(vaultKey, itemA, 0, "2026-11-29T00:00:00Z");
       await expect(
         store.applyPull({ latest_sync_seq: 1, items: [encRev0] }),
       ).rejects.toThrow(/invalid revision/i);
@@ -379,10 +374,9 @@ describe("hostile server & secret hygiene invariants in ExtensionVaultStore", ()
       // 5. Attachment cross-item swap rejected
       const attId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
       const otherItemId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-      const att = await encryptAttachment(keys.vaultKey, attId, idA, new TextEncoder().encode("secret-file"));
-      await expect(
-        decryptAttachment(keys.vaultKey, attId, otherItemId, att.nonce_b64, att.ciphertext_b64),
-      ).rejects.toThrow();
+      const live = (store as unknown as { session: { encryptAttachment: (a: string, i: string, b: Uint8Array) => { nonce_b64: string; ciphertext_b64: string }; decryptAttachment: (a: string, i: string, n: string, c: string) => Uint8Array } }).session;
+      const att = live.encryptAttachment(attId, idA, new TextEncoder().encode("secret-file"));
+      expect(() => live.decryptAttachment(attId, otherItemId, att.nonce_b64, att.ciphertext_b64)).toThrow();
 
       // 6. KDF downgrade policy enforcement (< 64 MiB or < 3 iter or below pinned)
       const pinned: KdfParams = {
@@ -420,11 +414,12 @@ describe("hostile server & secret hygiene invariants in ExtensionVaultStore", ()
       expect(syncOut.flushed).toBe(1);
       expect(await store.getPendingCount()).toBe(0);
 
-      // 8. Lock zeroes in-memory vaultKey bytes and clears session storage
-      const internalKey = (store as unknown as { vaultKey: Uint8Array | null }).vaultKey!;
-      expect(internalKey.some((b) => b !== 0)).toBe(true);
+      // 8. Lock drops the Rust session (its key is zeroized on drop) and clears session storage
+      expect(store.matchForUrl("https://offline.example.com").map((i) => i.id)).toEqual([offlineId]);
       await store.lock(false);
-      expect(internalKey.every((b) => b === 0)).toBe(true);
+      expect(store.matchForUrl("https://offline.example.com")).toEqual([]);
+      expect((store as unknown as { vault: unknown }).vault).toBeNull();
+      expect((store as unknown as { vaultKeyB64: string | null }).vaultKeyB64).toBeNull();
       expect(store.isUnlocked()).toBe(false);
       expect(store.getItems()).toHaveLength(0);
       expect(Object.keys(sessionData)).toHaveLength(0);

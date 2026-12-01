@@ -1,4 +1,4 @@
-# Flarepass gauntlet — 2026-11-30T22:23:55.315Z
+# Flarepass gauntlet — 2026-12-01T10:45:33.999Z
 
 positive: 59/59 · decoy: 24/24 · security: 14/14 · ceiling: 1/1
 

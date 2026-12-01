@@ -17,8 +17,7 @@ import { build } from "esbuild";
 import { compile } from "svelte/compiler";
 import { readFileSync } from "node:fs";
 import { chromium, type BrowserContext, type CDPSession, type Frame, type Page, type Worker } from "playwright";
-import { bytesToBase64, decryptEntry, encryptItem } from "../src/lib/crypto.js";
-import { generateTotpAt } from "../src/lib/totp.js";
+import { bytesToBase64, decryptEntry, encryptItem, totpNow } from "./core-node.js";
 import type { EncryptedItem, VaultItem } from "../src/lib/types.js";
 
 const EXT_DIR = resolve(import.meta.dirname, "../dist/chrome");
@@ -160,7 +159,7 @@ export class Gauntlet {
 
     const encrypted: EncryptedItem[] = [];
     for (const it of items) {
-      encrypted.push(await encryptItem(this.vaultKey, it, 1, it.updated_at));
+      encrypted.push(encryptItem(this.vaultKey, it, 1, it.updated_at));
     }
     await this.sw.evaluate(
       async ({ meta, encrypted, session, settings }) => {
@@ -200,7 +199,7 @@ export class Gauntlet {
   async lastPut(sinceCount: number): Promise<VaultItem | null> {
     const p = this.api.puts[this.api.puts.length - 1];
     if (!p || this.api.puts.length <= sinceCount) return null;
-    const entry = await decryptEntry(this.vaultKey, {
+    const entry = decryptEntry(this.vaultKey, {
       id: p.id,
       revision: p.body.item_revision,
       version: p.body.version,
@@ -534,9 +533,9 @@ export class T {
 export async function currentTotp(): Promise<string[]> {
   const now = Math.floor(Date.now() / 1000);
   const cfg = { secret: TOTP_SECRET, digits: 6, period: 30, algorithm: "SHA1" as const };
-  const a = await generateTotpAt(cfg, now);
-  const b = await generateTotpAt(cfg, now + 30);
-  const c = await generateTotpAt(cfg, now - 30);
+  const a = totpNow(cfg, 0, now);
+  const b = totpNow(cfg, 0, now + 30);
+  const c = totpNow(cfg, 0, now - 30);
   return [a.code, b.code, c.code];
 }
 

@@ -37,12 +37,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             )
             return
         }
-        let allItems = store.loadCachedItems(using: key)
+        let vault = store.openCachedVault(using: key)
         let targetUrls = serviceIdentifiers.compactMap(Self.serviceTargetUrl)
         var seen = Set<String>()
         var matched: [VaultItem] = []
         for url in targetUrls {
-            for item in DomainMatcher.matchItemsForUrl(allItems, targetUrl: url) {
+            // flarepass-core decides what matches (the same matcher the extension uses).
+            for item in (try? vault?.logins(for: url)) ?? [] {
                 if seen.insert(item.id).inserted {
                     matched.append(item)
                 }

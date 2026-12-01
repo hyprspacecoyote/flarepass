@@ -1,36 +1,33 @@
 import {
-  isNeverFillUrl,
-  matchItemsForUrl,
-  normalizeHost,
-  normalizeHostWithPort,
-  searchItems,
-} from "../lib/domain.js";
-import {
-  clearGeneratorHistory,
   generatePassphrase,
   generatePassword,
-  loadGeneratorHistory,
-  recordGeneratorHistory,
-} from "../lib/generator.js";
-import { checkPasswordsBreachedHibp } from "../lib/hibp.js";
-import {
   importBitwardenJson,
   importGenericCsv,
   importOnePasswordJson,
+  initCore,
+  isNeverFillUrl,
+  isValidRpIdForOrigin,
   mergeEnteExport,
-} from "../lib/importers.js";
-import { loadSettings, saveSettings } from "../lib/settings.js";
-import { effectiveTotpCode, generateTotpAt } from "../lib/totp.js";
+  normalizeHost,
+  normalizeHostWithPort,
+  normalizeServerOrigin,
+  parseOtpauthUri,
+  totpNow,
+} from "../lib/core.js";
+import { checkPasswordsBreachedHibp } from "../lib/hibp.js";
+import {
+  clearGeneratorHistory,
+  loadGeneratorHistory,
+  loadSettings,
+  recordGeneratorHistory,
+  saveSettings,
+} from "../lib/settings.js";
 import type { ExtensionSettings, VaultItem } from "../lib/types.js";
 import { WorkerApiClient } from "../lib/api.js";
 import { detectCategory } from "../../../ui/categories.js";
 import { folderOf, groupOf, isPortScoped, portsOf, withFolder, withPortScope } from "../lib/item-meta.js";
-import { ExtensionVaultStore, normalizeServerOrigin } from "../lib/vault.js";
-import {
-  createPasskey,
-  isValidRpIdForOrigin,
-  signPasskeyAssertion,
-} from "../lib/webauthn.js";
+import { ExtensionVaultStore } from "../lib/vault.js";
+import { createPasskey, signPasskeyAssertion } from "../lib/webauthn.js";
 
 const NATIVE_HOST_NAME = "com.flarepass.host";
 const CLIPBOARD_CLEAR_ALARM = "vw-clipboard-clear";
@@ -42,7 +39,7 @@ const tabCycleIndex = new Map<number, { url: string; index: number }>();
 
 function ensureReady(): Promise<void> {
   if (!readyPromise) {
-    readyPromise = store.hydrate();
+    readyPromise = initCore().then(() => store.hydrate());
   }
   return readyPromise;
 }
@@ -265,10 +262,9 @@ async function fillItemIntoTab(
   let totpCodeToUse: string | undefined;
   let totpRolledOver = false;
   if (item.totp) {
-    const t = await generateTotpAt(item.totp);
-    const eff = effectiveTotpCode(t, settings.totp_rollover_seconds);
-    totpCodeToUse = eff.code;
-    totpRolledOver = eff.rolledOver;
+    const t = totpNow(item.totp, settings.totp_rollover_seconds);
+    totpCodeToUse = t.effective_code;
+    totpRolledOver = t.rolled_over;
   }
 
   const isCard = item.type === "card";
@@ -402,7 +398,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 function itemMatchesExactHost(item: VaultItem, pageUrl: string, neverFillDomains: string[]): boolean {
-  if (matchItemsForUrl([item], pageUrl, neverFillDomains).length === 0) return false;
+  if (!store.offers(item.id, pageUrl, neverFillDomains)) return false;
   const pageHost = normalizeHost(pageUrl);
   if (!pageHost) return false;
   return (
@@ -443,7 +439,7 @@ async function authorizeAndFillItem(
   if (
     !isStructured &&
     !(opts.fromPopup && opts.forceDomainMismatch) &&
-    matchItemsForUrl([item], tabUrl, neverFillDomains).length === 0
+    !store.offers(item.id, tabUrl, neverFillDomains)
   ) {
     return { ok: false, error: "Item does not match this site" };
   }
@@ -851,20 +847,18 @@ async function handleMessage(
     case "QUERY_ITEMS": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const settings = await loadSettings();
-      const all = store.getItems();
-      const trashed = Boolean(msg.trashed);
-      if (trashed) {
+      if (msg.trashed) {
         return {
           ok: true,
           matched: [],
-          results: all.filter((i) => Boolean(i.trashed_at)).map(summarize),
+          results: store.getItems().filter((i) => Boolean(i.trashed_at)).map(summarize),
         };
       }
       const url = typeof msg.url === "string" ? msg.url : "";
       const query = typeof msg.query === "string" ? msg.query : "";
       const matched =
         url && !query ? store.matchForUrl(url, settings.never_fill_domains).map(summarize) : [];
-      const results = searchItems(all, query).map(summarize);
+      const results = store.search(query).map(summarize);
       return { ok: true, matched, results };
     }
 
@@ -877,9 +871,15 @@ async function handleMessage(
         | { code: string; next_code: string; remaining_seconds: number; period: number; rolledOver: boolean; effectiveCode: string }
         | undefined;
       if (item.totp) {
-        const t = await generateTotpAt(item.totp);
-        const eff = effectiveTotpCode(t, settings.totp_rollover_seconds);
-        totp = { ...t, rolledOver: eff.rolledOver, effectiveCode: eff.code };
+        const t = totpNow(item.totp, settings.totp_rollover_seconds);
+        totp = {
+          code: t.code,
+          next_code: t.next_code,
+          remaining_seconds: t.remaining_seconds,
+          period: t.period,
+          rolledOver: t.rolled_over,
+          effectiveCode: t.effective_code,
+        };
       }
       return { ok: true, item, totp };
     }
@@ -891,13 +891,12 @@ async function handleMessage(
       const settings = await loadSettings();
       let totp: { code: string; next_code: string; effective_code: string; rolled_over: boolean; remaining_seconds: number } | undefined;
       if (item.totp) {
-        const t = await generateTotpAt(item.totp);
-        const eff = effectiveTotpCode(t, settings.totp_rollover_seconds);
+        const t = totpNow(item.totp, settings.totp_rollover_seconds);
         totp = {
           code: t.code,
           next_code: t.next_code,
-          effective_code: eff.code,
-          rolled_over: eff.rolledOver,
+          effective_code: t.effective_code,
+          rolled_over: t.rolled_over,
           remaining_seconds: t.remaining_seconds,
         };
       }
@@ -909,14 +908,35 @@ async function handleMessage(
       };
     }
 
+    case "SAVE_SCANNED_TOTP": {
+      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
+      const totp = parseOtpauthUri(String(msg.uri ?? ""));
+      const host = typeof msg.url === "string" && msg.url ? normalizeHost(msg.url) ?? "" : "";
+      const now = new Date().toISOString();
+      await store.saveItem({
+        id: crypto.randomUUID(),
+        type: "login",
+        title: totp.issuer || host || "Scanned 2FA",
+        domains: host ? [host] : [],
+        username: totp.account,
+        totp,
+        favorite: false,
+        preferred_for_domain: false,
+        agent_policy: "prompt",
+        created_at: now,
+        updated_at: now,
+      });
+      return { ok: true, label: totp.issuer || totp.account || host };
+    }
+
     case "GET_TOTP": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const item = store.getItemById(String(msg.id ?? ""));
       if (!item?.totp) return { ok: false, error: "No TOTP configured" };
       const settings = await loadSettings();
-      const totp = await generateTotpAt(item.totp);
-      const eff = effectiveTotpCode(totp, settings.totp_rollover_seconds);
-      return { ok: true, totp, effective_code: eff.code, rolled_over: eff.rolledOver };
+      const t = totpNow(item.totp, settings.totp_rollover_seconds);
+      const totp = { code: t.code, next_code: t.next_code, remaining_seconds: t.remaining_seconds, period: t.period };
+      return { ok: true, totp, effective_code: t.effective_code, rolled_over: t.rolled_over };
     }
 
     case "UPDATE_ITEM_META": {
@@ -995,29 +1015,8 @@ async function handleMessage(
 
     case "GET_HEALTH": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const active = store.getItems().filter((i) => !i.trashed_at && i.type === "login");
-      const weakIds: string[] = [];
-      const no2faIds: string[] = [];
-      const byPw = new Map<string, string[]>();
-      for (const item of active) {
-        if (item.password) {
-          if (item.password.length < 12) weakIds.push(item.id);
-          const arr = byPw.get(item.password) ?? [];
-          arr.push(item.id);
-          byPw.set(item.password, arr);
-          if (!item.totp && !(item.passkeys && item.passkeys.length > 0)) {
-            no2faIds.push(item.id);
-          }
-        }
-      }
-      const reusedGroups = Array.from(byPw.values()).filter((g) => g.length > 1);
-      return {
-        ok: true,
-        totalLogins: active.length,
-        weakIds,
-        reusedGroups,
-        no2faIds,
-      };
+      const h = store.health();
+      return { ok: true, totalLogins: h.total_logins, weakIds: h.weak_ids, reusedGroups: h.reused_groups, no2faIds: h.no_2fa_ids };
     }
 
     case "RUN_HIBP_CHECK": {
@@ -1267,7 +1266,7 @@ async function handlePasskeyMessage(
 
     const userNameStr = typeof msg.userName === "string" ? msg.userName.trim() : "";
     const existing = userNameStr
-      ? matchItemsForUrl(store.getItems(), `https://${rpId}`).find(
+      ? store.matchForUrl(`https://${rpId}`).find(
           (i) => i.username?.toLowerCase() === userNameStr.toLowerCase(),
         )
       : undefined;

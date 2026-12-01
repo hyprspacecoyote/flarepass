@@ -1,4 +1,4 @@
-import type { ExtensionSettings } from "./types.js";
+import type { ExtensionSettings, GeneratorHistoryEntry } from "./types.js";
 
 const SETTINGS_KEY = "vw_settings_v1";
 
@@ -45,3 +45,22 @@ export async function saveSettings(patch: Partial<ExtensionSettings>): Promise<E
   await chrome.storage.local.set({ [SETTINGS_KEY]: next });
   return next;
 }
+
+const HISTORY_KEY = "vw_gen_history_v1";
+
+/** Recently generated secrets, kept in session storage only (gone when the browser closes). */
+export async function loadGeneratorHistory(): Promise<GeneratorHistoryEntry[]> {
+  const list = (await chrome.storage.session.get(HISTORY_KEY))[HISTORY_KEY];
+  return Array.isArray(list) ? (list as GeneratorHistoryEntry[]) : [];
+}
+
+export async function recordGeneratorHistory(value: string, mode: "password" | "passphrase"): Promise<GeneratorHistoryEntry[]> {
+  const next: GeneratorHistoryEntry[] = [
+    { value, mode, created_at: new Date().toISOString() },
+    ...(await loadGeneratorHistory()).filter((e) => e.value !== value),
+  ].slice(0, 25);
+  await chrome.storage.session.set({ [HISTORY_KEY]: next });
+  return next;
+}
+
+export const clearGeneratorHistory = () => chrome.storage.session.remove(HISTORY_KEY);

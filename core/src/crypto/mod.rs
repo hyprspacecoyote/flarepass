@@ -164,13 +164,13 @@ impl UnlockedKeys {
         )?);
 
         if enc.deleted {
-            let tomb: Tombstone = serde_json::from_slice(&plaintext)?;
+            let tomb: Tombstone = crate::json::from_slice(&plaintext)?;
             if tomb.id != enc.id {
                 return Err(VaultError::Decrypt);
             }
             Ok(DecryptedEntry::Tombstone(tomb))
         } else {
-            let item: VaultItem = serde_json::from_slice(&plaintext)?;
+            let item: VaultItem = crate::json::from_slice(&plaintext)?;
             if item.id != enc.id {
                 return Err(VaultError::Decrypt);
             }

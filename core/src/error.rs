@@ -41,6 +41,10 @@ pub enum VaultError {
     #[error("import error: {0}")]
     Import(String),
 
+    /// Bad user input, worded for showing to the user as-is.
+    #[error("{0}")]
+    Input(String),
+
     #[error("random number generation failed: {0}")]
     Rng(String),
 }

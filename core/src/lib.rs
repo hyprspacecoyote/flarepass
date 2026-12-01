@@ -1,10 +1,12 @@
 pub mod bridge;
+pub mod session;
 pub mod crypto;
 pub mod error;
 pub mod generator;
 mod generator_words;
 pub mod health;
 pub mod import_export;
+pub mod json;
 pub mod model;
 pub mod sync;
 pub mod totp;

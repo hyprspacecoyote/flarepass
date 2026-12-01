@@ -404,10 +404,14 @@ pub fn search_items<'a>(items: &'a [VaultItem], query: &str) -> Vec<&'a VaultIte
 }
 
 /// [`search_items`], optionally including trashed items (the Trash view searches those).
-pub fn search_items_with_trashed<'a>(items: &'a [VaultItem], query: &str, include_trashed: bool) -> Vec<&'a VaultItem> {
+pub fn search_items_with_trashed<'a>(
+    items: impl IntoIterator<Item = &'a VaultItem>,
+    query: &str,
+    include_trashed: bool,
+) -> Vec<&'a VaultItem> {
     let q = js_trim(query).to_lowercase();
     if q.is_empty() {
-        let mut all: Vec<&'a VaultItem> = items.iter().filter(|i| include_trashed || !i.is_trashed()).collect();
+        let mut all: Vec<&'a VaultItem> = items.into_iter().filter(|i| include_trashed || !i.is_trashed()).collect();
         all.sort_by(|a, b| {
             b.favorite
                 .cmp(&a.favorite)
@@ -418,7 +422,7 @@ pub fn search_items_with_trashed<'a>(items: &'a [VaultItem], query: &str, includ
     }
 
     let mut scored: Vec<(u8, &'a VaultItem)> = items
-        .iter()
+        .into_iter()
         .filter(|i| include_trashed || !i.is_trashed())
         .filter_map(|item| {
             let title_lc = item.title.to_lowercase();

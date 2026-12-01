@@ -35,3 +35,4 @@ argon2 = { version = "0.5", features = ["zeroize"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 argon2-kdf = "1.5"
 rayon = "1.10"
+

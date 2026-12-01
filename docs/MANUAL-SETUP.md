@@ -7,7 +7,9 @@ For developers who want to deploy and run Flarepass from source with Node, Rust,
 Before you start, make sure you have:
 - A free [Cloudflare account](https://dash.cloudflare.com/sign-up)
 - [Node.js](https://nodejs.org/) (v20+)
-- [Rust](https://rustup.rs/) (only needed for the Desktop app, CLI, SSH agent, or MCP server)
+- [Rust](https://rustup.rs/) via rustup. All vault logic is one Rust core (`core/`): the browser extension runs it as WebAssembly and the iOS package through UniFFI, so building either needs:
+  - the extension: `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130` (`npm run build` in `extension/` then compiles the core first)
+  - iOS: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, then `ios/build-core.sh` before `swift test` or an Xcode build
 
 ---
 

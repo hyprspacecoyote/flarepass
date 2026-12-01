@@ -1,9 +1,7 @@
 import jsQR from "jsqr";
-import { parseOtpauthUri } from "./totp.js";
-import type { TotpConfig } from "./types.js";
 
-/** Decodes an `otpauth://totp/...` QR code from a tab capture data URL using an offscreen canvas. */
-export async function decodeOtpauthQrFromDataUrl(dataUrl: string): Promise<TotpConfig> {
+/** Reads the text of the QR code in a tab capture data URL (an `otpauth://` URI, if it is a 2FA code). */
+export async function decodeQrTextFromDataUrl(dataUrl: string): Promise<string> {
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
     el.onload = () => resolve(el);
@@ -17,5 +15,5 @@ export async function decodeOtpauthQrFromDataUrl(dataUrl: string): Promise<TotpC
   const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const decoded = jsQR(data.data, data.width, data.height, { inversionAttempts: "attemptBoth" });
   if (!decoded?.data) throw new Error("No QR code found in the visible tab");
-  return parseOtpauthUri(decoded.data);
+  return decoded.data;
 }

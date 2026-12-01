@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { detectCategory } from "../../../ui/categories.js";
-import { matchItemsForUrl } from "./domain.js";
+import { matchItemsForUrl } from "./core.js";
 import { folderOf, groupOf, isPortScoped, portsOf, withFolder, withPortScope } from "./item-meta.js";
 import type { VaultItem } from "./types.js";
 

@@ -1,18 +1,38 @@
 import { describe, expect, it } from "vitest";
-import { base64ToBytes, bytesToBase64, encryptItem, encryptTombstone, randomBytes } from "./crypto.js";
 import {
+  base64ToBytes,
+  bytesToBase64,
+  callCore,
+  generatePassphrase,
+  generatePassword,
   isNeverFillUrl,
   matchItemsForUrl,
-  matchUriRule,
   normalizeHost,
   normalizeHostWithPort,
+  normalizeServerOrigin,
+  parseOtpauthUri,
+  randomBytes,
   siteGroupKey,
-} from "./domain.js";
-import { generatePassphrase, generatePassword } from "./generator.js";
-import { importBitwardenJson, mergeEnteExport } from "./importers.js";
-import { generateTotpAt, parseOtpauthUri } from "./totp.js";
-import type { EncryptedItem, SyncPullResponse, VaultItem } from "./types.js";
-import { ExtensionVaultStore, normalizeServerOrigin } from "./vault.js";
+  totpNow,
+} from "./core.js";
+import type { EncryptedItem, SyncPullResponse, TotpConfig, UriRule, VaultItem } from "./types.js";
+import { ExtensionVaultStore } from "./vault.js";
+
+const encryptItem = (key: Uint8Array, item: VaultItem, revision: number, updated_at: string) =>
+  callCore<{ encrypted: EncryptedItem }>({ op: "encrypt_item", vault_key_b64: bytesToBase64(key), item, revision, updated_at })
+    .encrypted;
+const encryptTombstone = (key: Uint8Array, item_id: string, revision: number, deleted_at: string) =>
+  callCore<{ encrypted: EncryptedItem }>({ op: "encrypt_tombstone", vault_key_b64: bytesToBase64(key), item_id, revision, deleted_at })
+    .encrypted;
+const matchUriRule = (rule: UriRule, target_url: string) =>
+  callCore<{ tier: number }>({ op: "domain_match_rule", rule, target_url }).tier;
+const importBitwardenJson = (json: string, now: string) =>
+  callCore<{ items: VaultItem[]; warnings: string[] }>({ op: "import_bitwarden", json, now });
+const mergeEnteExport = (items: VaultItem[], text: string, now: string) => {
+  const r = callCore<{ items: VaultItem[]; merged: number; created: number; warnings: string[] }>({ op: "merge_ente", items, text, now });
+  items.splice(0, items.length, ...r.items);
+  return r;
+};
 
 function installMockChromeStorage() {
   const localData: Record<string, unknown> = {};
@@ -108,7 +128,7 @@ describe("extension historical bug regressions", () => {
     expect(ente.merged).toBe(0);
     expect(ente.created).toBe(1);
     expect(ente.warnings.length).toBe(1);
-    expect(dropbox.totp).toBeUndefined();
+    expect(enteItems[0]?.totp).toBeUndefined();
     expect(enteItems[1]?.totp?.algorithm).toBe("SHA256");
   });
 
@@ -137,12 +157,8 @@ describe("extension historical bug regressions", () => {
     expect(() => base64ToBytes(" AAAA ")).toThrow();
     expect(() => parseOtpauthUri("otpauth://totp/Test:nick?secret=JBSWY3DPEHPK3PXP&algorithm=MD5")).toThrow();
     expect(() => parseOtpauthUri("otpauth://totp/Test:nick?secret=JBSWY3DPEHPK3PXP&digits=5")).toThrow();
-    await expect(
-      generateTotpAt({ secret: "ßßßßßßßß", digits: 6, period: 30, algorithm: "SHA1" }, 59),
-    ).rejects.toThrow();
-    await expect(
-      generateTotpAt({ secret: "JBSWY3DPEHPK3PXP", digits: 6, period: 0, algorithm: "SHA1" }, 59),
-    ).rejects.toThrow();
+    expect(() => totpNow({ secret: "ßßßßßßßß", digits: 6, period: 30, algorithm: "SHA1" } as TotpConfig, 0, 59)).toThrow();
+    expect(() => totpNow({ secret: "JBSWY3DPEHPK3PXP", digits: 6, period: 0, algorithm: "SHA1" } as TotpConfig, 0, 59)).toThrow();
 
     // Password & passphrase generators respect constraints
     const pw = generatePassword({ length: 24, minDigits: 3, minSymbols: 3, excludeAmbiguous: true });
@@ -193,8 +209,8 @@ describe("extension historical bug regressions", () => {
       updated_at: "2026-11-29T00:00:00Z",
     };
 
-    const enc1 = await encryptItem(vaultKey, item1, 1, "2026-11-29T00:00:00Z");
-    const enc2 = await encryptItem(vaultKey, item2, 1, "2026-11-29T00:00:00Z");
+    const enc1 = encryptItem(vaultKey, item1, 1, "2026-11-29T00:00:00Z");
+    const enc2 = encryptItem(vaultKey, item2, 1, "2026-11-29T00:00:00Z");
     const applyPull = (
       store as unknown as { applyPull: (p: SyncPullResponse) => Promise<{ pulled: number; latestSyncSeq: number }> }
     ).applyPull.bind(store);
@@ -214,21 +230,21 @@ describe("extension historical bug regressions", () => {
     }
 
     // Apply tombstone for id1 at rev 2
-    const tomb1 = await encryptTombstone(vaultKey, id1, 2, "2026-11-29T00:01:00Z");
+    const tomb1 = encryptTombstone(vaultKey, id1, 2, "2026-11-29T00:01:00Z");
     await applyPull({ latest_sync_seq: 3, items: [tomb1] });
     expect(store.getItemById(id1)).toBeUndefined();
 
     // Tombstone resurrection attempt at rev 3 MUST throw AND leave store untouched (atomicity!)
     const id3 = "33333333-3333-4333-8333-333333333333";
     const item3: VaultItem = { ...item1, id: id3, title: "Should Not Commit On Partial Fail" };
-    const enc3 = await encryptItem(vaultKey, item3, 1, "2026-11-29T00:02:00Z");
-    const zombie1: EncryptedItem = await encryptItem(vaultKey, item1, 3, "2026-11-29T00:02:00Z");
+    const enc3 = encryptItem(vaultKey, item3, 1, "2026-11-29T00:02:00Z");
+    const zombie1: EncryptedItem = encryptItem(vaultKey, item1, 3, "2026-11-29T00:02:00Z");
 
     // Put valid item3 FIRST and zombie1 SECOND across chunk boundary (> 64 items) to prove multi-batch atomicity!
     const batchItems: EncryptedItem[] = [enc3];
     for (let k = 0; k < 65; k++) {
       const uid = `44444444-4444-4444-8444-${String(k).padStart(12, "0")}`;
-      batchItems.push(await encryptItem(vaultKey, { ...item1, id: uid, title: `Pad ${k}` }, 1, "2026-11-29T00:02:00Z"));
+      batchItems.push(encryptItem(vaultKey, { ...item1, id: uid, title: `Pad ${k}` }, 1, "2026-11-29T00:02:00Z"));
     }
     batchItems.push(zombie1);
 
@@ -237,5 +253,25 @@ describe("extension historical bug regressions", () => {
     expect(store.getItemById(id3)).toBeUndefined();
     expect(store.getItemById(id1)).toBeUndefined();
     expect(store.getItems().length).toBe(1);
+  });
+});
+
+describe("pre-WASM vault envelopes", () => {
+  it("open when the old client wrote an unpaired UTF-16 surrogate (read as U+FFFD)", () => {
+    const id = "55555555-5555-4555-8555-555555555555";
+    const vault_key_b64 = bytesToBase64(randomBytes(32));
+    // What the TypeScript client did before the collapse: AES-GCM over JSON.stringify(item).
+    const item = { id, type: "login", title: "pass\ud83dword", domains: [], created_at: "x", updated_at: "x" };
+    const sealed = callCore<{ nonce_b64: string; ciphertext_b64: string }>({
+      op: "seal",
+      key_b64: vault_key_b64,
+      plaintext_b64: bytesToBase64(new TextEncoder().encode(JSON.stringify(item).replace("�", "\\ud83d"))),
+      aad: `vw-v1:item:${id}:rev:1:del:0`,
+    });
+    const encrypted = { id, revision: 1, version: "vw-v1", deleted: false, updated_at: "x", ...sealed };
+    const dec = callCore<{ item: VaultItem }>({ op: "decrypt_entry", vault_key_b64, encrypted });
+    expect(dec.item.title).toBe("pass�word");
+    // Requests carrying such strings work too.
+    expect(callCore<{ ids: string[] }>({ op: "search_items", items: [], query: "\ud83d" }).ids).toEqual([]);
   });
 });
