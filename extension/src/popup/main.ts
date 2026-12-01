@@ -506,8 +506,13 @@ $("btn-pin-unlock").onclick = () => {
 $<HTMLInputElement>("input-search").oninput = () => void refreshItems();
 $("btn-sync").onclick = async () => {
   const b = $("btn-sync"); b.classList.add("spinning");
-  try { await sendBg({ type: "SYNC" }); } finally { b.classList.remove("spinning"); }
-  b.dataset.count = ""; await refreshItems();
+  let r: { ok: boolean; error?: string };
+  try { r = await sendBg({ type: "SYNC" }); } catch (err) { r = { ok: false, error: String(err) }; } finally { b.classList.remove("spinning"); }
+  if (!r.ok) return showVaultToast(`Couldn't sync: ${r.error || "server unreachable"}`);
+  const status = await sendBg<{ pendingCount?: number }>({ type: "STATUS" });
+  b.dataset.count = status.pendingCount ? String(status.pendingCount) : "";
+  showVaultToast("Synced");
+  await refreshItems();
 };
 $("btn-lock").onclick = async () => { await sendBg({ type: "LOCK" }); await init(); };
 

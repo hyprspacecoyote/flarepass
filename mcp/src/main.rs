@@ -36,7 +36,7 @@ struct Cli {
     config_dir: Option<PathBuf>,
 
     /// Opt-in plaintext file keystore fallback for trusted headless Linux nodes without a keyring daemon
-    #[arg(long, env = "FLAREPASS_INSECURE_FILE_KEYSTORE")]
+    #[arg(long, env = "FLAREPASS_INSECURE_FILE_KEYSTORE", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::SetTrue)]
     insecure_file_keystore: bool,
 
     #[command(subcommand)]

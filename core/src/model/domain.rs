@@ -13,7 +13,10 @@ const MAX_REGEX_TARGET_CHARS: usize = 512;
 pub fn normalize_server_origin(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     // Accept a bare host ("flarepass.you.workers.dev") as well as a full URL with any path.
-    let with_scheme = if trimmed.contains("://") { trimmed.to_string() } else { format!("https://{trimmed}") };
+    // A bare localhost address means a local dev server, which only speaks plain http.
+    let bare_host = trimmed.split(['/', ':']).next().unwrap_or("").to_ascii_lowercase();
+    let default_scheme = if bare_host == "localhost" || bare_host == "127.0.0.1" { "http" } else { "https" };
+    let with_scheme = if trimmed.contains("://") { trimmed.to_string() } else { format!("{default_scheme}://{trimmed}") };
     let parsed = Url::parse(&with_scheme)
         .map_err(|e| VaultError::Import(format!("invalid server URL: {e}")))?;
     let host = parsed

@@ -16,7 +16,7 @@ const items: Item[] = [
   mk("Electric Co", "austinenergy.com", "nickg", { tags: ["Bills"] }),
   mk("X", "x.com", "@coyote"),
 ];
-const summary = (i: Item) => ({ id: i.id, type: i.type, title: i.title, domains: i.domains, uris: i.uris, username: i.username, favorite: i.favorite, preferred_for_domain: i.preferred_for_domain, tags: i.tags, has_totp: Boolean(i.totp), passkey_count: i.passkeys?.length ?? 0, trashed_at: null });
+const summary = (i: Item) => ({ id: i.id, type: i.type, title: i.title, domains: i.domains, uris: (i.uris ?? []).map((u: Item) => u.uri), icon: i.icon ?? null, username: i.username, favorite: i.favorite, preferred_for_domain: i.preferred_for_domain, tags: i.tags, has_totp: Boolean(i.totp), passkey_count: i.passkeys?.length ?? 0, trashed_at: null });
 const settings = { auto_lock_minutes: 30, biometric_unlock_enabled: true, pin_unlock_enabled: false, pin_require_master_on_restart: true, lock_on_sleep: true, lock_on_screen_lock: true, clipboard_clear_seconds: 30, concealed_clipboard_enabled: true, totp_rollover_seconds: 5, quick_access_enabled: true, trash_retention_days: 30 };
 const state = { unlocked: new URLSearchParams(location.search).get("locked") === null };
 

@@ -1058,27 +1058,21 @@ async function handleMessage(
     case "IMPORT_BITWARDEN": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const report = importBitwardenJson(String(msg.json ?? ""));
-      for (const item of report.items) {
-        await store.saveItem(item);
-      }
+      await store.saveItems(report.items);
       return { ok: true, imported: report.items.length, warnings: report.warnings };
     }
 
     case "IMPORT_CSV": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const report = importGenericCsv(String(msg.text ?? ""));
-      for (const item of report.items) {
-        await store.saveItem(item);
-      }
+      await store.saveItems(report.items);
       return { ok: true, imported: report.items.length, warnings: report.warnings };
     }
 
     case "IMPORT_ONEPASSWORD": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const report = importOnePasswordJson(String(msg.json ?? ""));
-      for (const item of report.items) {
-        await store.saveItem(item);
-      }
+      await store.saveItems(report.items);
       return { ok: true, imported: report.items.length, warnings: report.warnings };
     }
 
@@ -1133,11 +1127,7 @@ async function handleMessage(
       const beforeIds = new Set(items.map((i) => i.id));
       const beforeTotp = new Map(items.map((i) => [i.id, Boolean(i.totp)]));
       const summary = mergeEnteExport(items, String(msg.text ?? ""));
-      for (const item of items) {
-        if (!beforeIds.has(item.id) || (item.totp && !beforeTotp.get(item.id))) {
-          await store.saveItem(item);
-        }
-      }
+      await store.saveItems(items.filter((item) => !beforeIds.has(item.id) || (item.totp && !beforeTotp.get(item.id))));
       return { ok: true, ...summary };
     }
 

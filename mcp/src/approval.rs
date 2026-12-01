@@ -202,6 +202,10 @@ pub fn prompt_user_approval(
         format!(
             "An AI agent wants to SAVE a new item to Flarepass:\n\nTitle: {safe_title}\nReason: {safe_reason}\n\nAllow saving this item?"
         )
+    } else if let Some(cmd) = safe_reason.strip_prefix("Run: ") {
+        format!(
+            "A command started with `flarepass run` wants a Flarepass secret:\n\nItem: {safe_title}\nFields: {safe_fields}\nCommand: {cmd}\n\nAllow this request?"
+        )
     } else {
         format!(
             "An AI agent is requesting access to a Flarepass secret:\n\nItem: {safe_title}\nFields: {safe_fields}\nReason: {safe_reason}\n\nAllow this request?"

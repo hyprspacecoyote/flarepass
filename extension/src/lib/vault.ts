@@ -38,6 +38,15 @@ const ITEM_KEY_PREFIX = "vw_item:";
 const SESSION_KEY = "vw_session_keys_v1";
 /** Copy of the unlocked session kept on disk only while auto-lock is set to Never. */
 const NEVER_LOCK_SESSION_KEY = "vw_never_lock_session_v1";
+/** Opaque id (not a credential) of this browser's latest server session, so the next sign-in can retire it. */
+const LAST_SESSION_ID_KEY = "vw_last_session_id_v1";
+
+/** Mirrors the Worker's session id: base64url(SHA-256("vw-session-id:" + base64(SHA-256(token))))[0..24]. */
+async function sessionIdForToken(token: string): Promise<string> {
+  const sha = async (s: string) => bytesToBase64(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
+  const id = await sha(`vw-session-id:${await sha(token)}`);
+  return id.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "").slice(0, 24);
+}
 /** lockTimeoutMinutes value meaning: stay unlocked across browser restarts. */
 export const NEVER_LOCK = -1;
 const PIN_KEY = "vw_pin_blob_v1";
@@ -105,7 +114,9 @@ export function normalizeServerOrigin(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) throw new Error("Enter your Flarepass server address");
   // Accept a bare host ("flarepass.you.workers.dev") as well as a full URL with any path.
-  const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+  // A bare localhost address means a local dev server, which only speaks plain http.
+  const local = /^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(trimmed);
+  const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `${local ? "http" : "https"}://${trimmed}`);
   const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
   if (url.protocol !== "https:" && !(isLocal && url.protocol === "http:")) {
     throw new Error("Server URL must use HTTPS (or http://localhost for local development)");
@@ -383,6 +394,26 @@ export class ExtensionVaultStore {
     this.unlockedAt = Date.now();
     await this.persistMeta();
     await this.persistSession();
+    await this.retirePreviousSession();
+  }
+
+  /**
+   * A browser restart drops the in-memory session without signing out, which would leave a stale
+   * entry in Devices after every restart. After each new sign-in, sign out this browser's previous
+   * session. Skipped while a PIN is set up, because the PIN unlocks with the session it was made with.
+   */
+  private async retirePreviousSession(): Promise<void> {
+    if (!this.token || !this.cache.serverOrigin) return;
+    try {
+      const id = await sessionIdForToken(this.token);
+      const prev = (await chrome.storage.local.get(LAST_SESSION_ID_KEY))[LAST_SESSION_ID_KEY];
+      await chrome.storage.local.set({ [LAST_SESSION_ID_KEY]: id });
+      if (typeof prev === "string" && prev !== id && !(await this.hasPin())) {
+        await new WorkerApiClient(this.cache.serverOrigin, this.token).revokeSession(prev).catch(() => {});
+      }
+    } catch {
+      /* best effort: a leftover session only clutters the Devices list */
+    }
   }
 
   async unlockAndLogin(
@@ -466,6 +497,7 @@ export class ExtensionVaultStore {
     this.cache.metadata = loginRes.metadata;
     await this.persistMeta();
     await this.persistSession();
+    await this.retirePreviousSession();
 
     await this.rebuildDecryptedIndex();
     if (loginRes.sync) {
@@ -786,6 +818,15 @@ export class ExtensionVaultStore {
       }
       throw err;
     }
+  }
+
+  /** Saves many new items (imports) a few at a time, so a large vault doesn't take one round trip per item. */
+  async saveItems(items: VaultItem[], concurrency = 8): Promise<void> {
+    let next = 0;
+    const worker = async () => {
+      while (next < items.length) await this.saveItem(items[next++]!);
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
   }
 
   /** Soft-deletes an item into Trash (recoverable for 30 days by default). */

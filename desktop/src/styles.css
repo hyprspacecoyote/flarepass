@@ -382,3 +382,23 @@ body {
   right: 20px;
   bottom: 68px;
 }
+
+/* Narrow windows (down to the 820px minimum): tighter columns so the detail fields stay usable. */
+@media (max-width: 1000px) {
+  .workspace {
+    grid-template-columns: 172px 240px minmax(0, 1fr);
+  }
+
+  .form-row {
+    grid-template-columns: 82px minmax(0, 1fr) auto;
+  }
+
+  .detail {
+    padding: 18px 16px 40px;
+  }
+
+  .detail-actions {
+    margin: 0 -16px -40px;
+    padding: 12px 16px;
+  }
+}

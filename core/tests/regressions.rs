@@ -33,6 +33,9 @@ fn regression_d12fc2e7_normalize_server_origin_and_bitwarden_passkey_cred_id() {
         normalize_server_origin("http://127.0.0.1:8787").unwrap(),
         "http://127.0.0.1:8787"
     );
+    // Bare addresses: https for real hosts, http for a local dev server.
+    assert_eq!(normalize_server_origin("vault.example.com").unwrap(), "https://vault.example.com");
+    assert_eq!(normalize_server_origin("localhost:8787").unwrap(), "http://localhost:8787");
 
     // Bitwarden passkey credentialId normalization (b64. prefix & UUID -> base64url)
     let bw = r#"{

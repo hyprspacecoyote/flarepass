@@ -895,6 +895,11 @@ $("btn-sync").onclick = async () => {
   try { await invoke("sync_vault"); toast("Synced"); } finally { b.classList.remove("spinning"); }
   await refresh();
 };
+// Any command that fails (offline, locked, server error) says so instead of failing silently.
+window.addEventListener("unhandledrejection", (e) => {
+  const msg = e.reason instanceof Error ? e.reason.message : String(e.reason);
+  toast(msg.length > 140 ? `${msg.slice(0, 140)}…` : msg);
+});
 $("btn-gen-modal").onclick = () => void openGeneratorModal();
 $("btn-health-modal").onclick = () => void openHealthModal();
 $("btn-settings-modal").onclick = () => void openSettingsModal();
