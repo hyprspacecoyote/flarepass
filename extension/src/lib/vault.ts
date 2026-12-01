@@ -125,7 +125,11 @@ export class ExtensionVaultStore {
   /** Read-only mirror of the session's visible items, for the UI. Rust decides what is in it. */
   private decryptedItems = new Map<string, VaultItem>();
 
+  /** Bumped whenever the visible items change, so callers can memoize views of them. */
+  version = 0;
+
   private mirror(changes: Changes): void {
+    if (changes.removed.length || changes.upserted.length) this.version++;
     for (const id of changes.removed) this.decryptedItems.delete(id);
     for (const item of changes.upserted) this.decryptedItems.set(item.id, item);
   }
@@ -136,6 +140,7 @@ export class ExtensionVaultStore {
   }
 
   private resetUnlocked(): void {
+    this.version++;
     this.vault?.close();
     this.vault = null;
     this.vaultKeyB64 = null;
@@ -991,6 +996,7 @@ export class ExtensionVaultStore {
   /** Opens the Rust session from the cached envelopes, then re-applies queued offline edits. */
   private async rebuildDecryptedIndex(): Promise<void> {
     this.decryptedItems.clear();
+    this.version++;
     this.vault?.close();
     this.vault = null;
     if (!this.vaultKeyB64) return;

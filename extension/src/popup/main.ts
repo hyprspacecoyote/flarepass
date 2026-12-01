@@ -130,10 +130,8 @@ function setFilter(f: string) {
   try { localStorage.setItem(FILTER_KEY, f); } catch { /* per-viewer convenience only */ }
   void refreshItems();
 }
-function renderFilterRow(items: ItemSummary[]) {
-  const counts = new Map<string, number>();
-  for (const i of items) counts.set(i.group, (counts.get(i.group) ?? 0) + 1);
-  const favCount = items.filter((i) => i.favorite).length;
+function renderFilterRow(groupCounts: Record<string, number>, favCount: number, total: number) {
+  const counts = new Map(Object.entries(groupCounts));
   const groups = [...counts.keys()].sort((a, b) =>
     a === "Other" ? 1 : b === "Other" ? -1 : (counts.get(b)! - counts.get(a)!) || a.localeCompare(b));
   if (activeFilter !== "all" && !(activeFilter === "fav" ? favCount : counts.has(activeFilter))) activeFilter = "all";
@@ -151,7 +149,7 @@ function renderFilterRow(items: ItemSummary[]) {
   if (favCount) chips.push(chipFor("fav", "★ Favorites", favCount));
   for (const g of groups) chips.push(chipFor(g, g, counts.get(g)));
   $("filter-row").replaceChildren(...chips);
-  $("filter-row").hidden = items.length === 0;
+  $("filter-row").hidden = total === 0;
   chips.find((c) => c.classList.contains("active"))?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
@@ -231,38 +229,74 @@ $("item-new-folder").addEventListener("keydown", (e) => { if (e.key === "Enter")
 $("btn-item-back").onclick = () => { showTab("vault"); void refreshItems(); };
 
 let renderGeneration = 0;
-async function refreshItems() {
+interface ItemPage {
+  ok: boolean;
+  error?: string;
+  matched: ItemSummary[];
+  favorites: ItemSummary[];
+  results: ItemSummary[];
+  total: number;
+  groups: Record<string, number>;
+  favCount: number;
+}
+/** About two screens of rows: drawn before anything else so the list is usable at once. */
+const FIRST_PAGE = 24;
+const NEXT_PAGE = 250;
+const queryItems = (offset: number, limit: number) =>
+  sendBg<ItemPage>({
+    type: "QUERY_ITEMS",
+    url: currentTabUrl,
+    query: $<HTMLInputElement>("input-search").value,
+    filter: activeFilter,
+    offset,
+    limit,
+  });
+
+/** Draws the vault list from the first page; `first` lets init() start the query before STATUS returns. */
+async function refreshItems(first?: Promise<ItemPage>) {
   const gen = ++renderGeneration;
   const query = $<HTMLInputElement>("input-search").value;
-  const res = await sendBg<{ ok: boolean; matched: ItemSummary[]; results: ItemSummary[] }>({ type: "QUERY_ITEMS", url: currentTabUrl, query });
+  let res = await (first ?? queryItems(0, FIRST_PAGE));
   if (!res.ok || gen !== renderGeneration) return; // a newer search is already on its way
+  const requested = activeFilter;
+  renderFilterRow(res.groups, res.favCount, Object.values(res.groups).reduce((a, b) => a + b, 0));
+  if (activeFilter !== requested) {
+    res = await queryItems(0, FIRST_PAGE); // the filter's group is gone; renderFilterRow fell back to All
+    if (!res.ok || gen !== renderGeneration) return;
+  }
   const matchedIds = new Set(res.matched.map((i) => i.id));
-  const all = res.results;
-  renderFilterRow(all);
   const isAll = activeFilter === "all";
-  const shownItems = isAll ? all : activeFilter === "fav" ? all.filter((i) => i.favorite) : all.filter((i) => i.group === activeFilter);
   const showMatched = res.matched.length > 0 && !query && isAll;
   $("section-matched").hidden = !showMatched;
   $("list-matched").replaceChildren(...(showMatched ? res.matched.map((i) => renderItemCard(i, "match")) : []));
   const fillModeFor = (i: ItemSummary): "match" | "force" | "none" =>
     !currentTabUrl ? "none" : matchedIds.has(i.id) || i.type === "card" || i.type === "identity" ? "match" : "force";
-  const favs = isAll && !query ? all.filter((i) => i.favorite) : [];
-  $("section-favorites").hidden = favs.length === 0;
-  $("list-favorites").replaceChildren(...favs.map((i) => renderItemCard(i, fillModeFor(i))));
+  $("section-favorites").hidden = res.favorites.length === 0;
+  $("list-favorites").replaceChildren(...res.favorites.map((i) => renderItemCard(i, fillModeFor(i))));
   $("all-label").textContent = isAll ? "All" : activeFilter === "fav" ? "Favorites" : activeFilter;
-  res.results = shownItems;
   const list = $("list-all");
   if (!res.results.length) {
     list.replaceChildren(el("p", "empty-state", query ? "No matches" : "No logins yet"));
     return;
   }
-  // Draw the first screenful now and the rest in chunks, so big vaults open instantly.
-  list.replaceChildren(...res.results.slice(0, 60).map((i) => renderItemCard(i, fillModeFor(i))));
-  for (let start = 60; start < res.results.length; start += 250) {
-    await new Promise(requestAnimationFrame);
+  // Draw the first screens now; fetch more rows only as the user scrolls toward the end.
+  list.replaceChildren(...res.results.map((i) => renderItemCard(i, fillModeFor(i))));
+  let offset = res.results.length;
+  if (offset >= res.total) return;
+  const sentinel = el("div", "list-sentinel");
+  list.append(sentinel);
+  const more = new IntersectionObserver(async (entries) => {
+    if (!entries.some((e) => e.isIntersecting)) return;
+    more.disconnect();
     if (gen !== renderGeneration) return; // a newer search replaced this list
-    list.append(...res.results.slice(start, start + 250).map((i) => renderItemCard(i, fillModeFor(i))));
-  }
+    const next = await queryItems(offset, NEXT_PAGE);
+    if (!next.ok || gen !== renderGeneration) return;
+    sentinel.before(...next.results.map((i) => renderItemCard(i, fillModeFor(i))));
+    offset += next.results.length;
+    if (offset < res.total && next.results.length) more.observe(sentinel);
+    else sentinel.remove();
+  }, { rootMargin: "600px" });
+  more.observe(sentinel);
 }
 
 function renderGenHistory(history: GeneratorHistoryEntry[]) {
@@ -369,6 +403,8 @@ async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   currentTabUrl = tab?.url ?? "";
   currentTabId = tab?.id ?? null;
+  // Ask for the list together with STATUS: when the vault is unlocked the rows are already on their way.
+  const firstPage = queryItems(0, FIRST_PAGE);
   const status = await sendBg<{ ok: boolean; unlocked: boolean; serverUrl: string; hasPin: boolean; pendingCount?: number; settings: ExtensionSettings }>({ type: "STATUS" });
   if (status.serverUrl) {
     $<HTMLInputElement>("input-server").value = status.serverUrl;
@@ -378,7 +414,7 @@ async function init() {
   }
   if (status.settings) hydrateSettingsForm(status.settings);
   $("btn-sync").dataset.count = status.pendingCount ? String(status.pendingCount) : "";
-  if (status.unlocked) { showTab("vault"); await refreshItems(); $<HTMLInputElement>("input-search").focus(); }
+  if (status.unlocked) { showTab("vault"); await refreshItems(firstPage); $<HTMLInputElement>("input-search").focus(); }
   else {
     showTab("unlock");
     const bio = Boolean(status.settings?.biometric_unlock_enabled), pin = Boolean(status.hasPin);

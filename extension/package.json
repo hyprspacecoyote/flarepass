@@ -12,7 +12,9 @@
     "gauntlet": "npm run build && npm run gauntlet:run",
     "gauntlet:run": "vitest run --config gauntlet/vitest.config.ts gauntlet/gauntlet.e2e.ts",
     "gauntlet:firefox": "npm run build && vitest run --config gauntlet/vitest.config.ts gauntlet/firefox.e2e.ts",
-    "core": "node scripts/build-core.mjs"
+    "core": "node scripts/build-core.mjs",
+    "bench": "npm run build && npm run bench:run",
+    "bench:run": "vitest run --config bench/vitest.config.ts"
   },
   "dependencies": {
     "jsqr": "^1.4.0"

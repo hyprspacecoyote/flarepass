@@ -156,6 +156,29 @@ async function clearClipboardIfUnchanged(): Promise<void> {
   }
 }
 
+/** The ranked list for one query, kept until the vault changes (pages of one list share it). */
+let lastList: { query: string; version: number; all: ReturnType<typeof summaryOf>[]; groups: Record<string, number>; favorites: ReturnType<typeof summaryOf>[] } | null = null;
+function rankedList(query: string) {
+  if (lastList?.query === query && lastList.version === store.version) return lastList;
+  const all = store.search(query).map(summaryOf);
+  const groups: Record<string, number> = {};
+  const favorites: ReturnType<typeof summaryOf>[] = [];
+  for (const i of all) {
+    groups[i.group] = (groups[i.group] ?? 0) + 1;
+    if (i.favorite) favorites.push(i);
+  }
+  lastList = { query, version: store.version, all, groups, favorites };
+  return lastList;
+}
+
+/** Summaries are cached per item object: the store replaces an item's object whenever it changes. */
+const summaryCache = new WeakMap<VaultItem, ReturnType<typeof summarize>>();
+function summaryOf(item: VaultItem) {
+  let s = summaryCache.get(item);
+  if (!s) summaryCache.set(item, (s = summarize(item)));
+  return s;
+}
+
 function summarize(item: VaultItem) {
   return {
     id: item.id,
@@ -694,7 +717,7 @@ async function handleMessage(
 
   switch (msg.type) {
     case "STATUS": {
-      const settings = await loadSettings();
+      const [settings, pendingCount, hasPin] = await Promise.all([loadSettings(), store.getPendingCount(), store.hasPin()]);
       const all = store.getItems();
       const activeCount = all.filter((i) => !i.trashed_at).length;
       const trashCount = all.length - activeCount;
@@ -704,9 +727,9 @@ async function handleMessage(
         serverUrl: store.getServerUrl(),
         itemCount: activeCount,
         trashCount,
-        pendingCount: await store.getPendingCount(),
+        pendingCount,
         lockTimeoutMinutes: store.getLockTimeoutMinutes(),
-        hasPin: await store.hasPin(),
+        hasPin,
         settings,
       };
     }
@@ -862,21 +885,33 @@ async function handleMessage(
     }
 
     case "QUERY_ITEMS": {
+      // One page of the list (offset/limit) with the counts the filter row needs, so opening
+      // the popup or typing never ships the whole vault to the popup.
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const settings = await loadSettings();
+      const page = <T>(list: T[]) => {
+        const offset = Math.max(0, Number(msg.offset) || 0);
+        return msg.limit === undefined ? list.slice(offset) : list.slice(offset, offset + Math.max(0, Number(msg.limit) || 0));
+      };
       if (msg.trashed) {
-        return {
-          ok: true,
-          matched: [],
-          results: store.getItems().filter((i) => Boolean(i.trashed_at)).map(summarize),
-        };
+        const trashed = store.getItems().filter((i) => Boolean(i.trashed_at)).map(summaryOf);
+        return { ok: true, matched: [], results: page(trashed), total: trashed.length };
       }
       const url = typeof msg.url === "string" ? msg.url : "";
       const query = typeof msg.query === "string" ? msg.query : "";
-      const matched =
-        url && !query ? store.matchForUrl(url, settings.never_fill_domains).map(summarize) : [];
-      const results = store.search(query).map(summarize);
-      return { ok: true, matched, results };
+      const filter = typeof msg.filter === "string" ? msg.filter : "all";
+      const matched = url && !query && !msg.offset ? store.matchForUrl(url, settings.never_fill_domains).map(summaryOf) : [];
+      const { all, groups, favorites } = rankedList(query);
+      const shown = filter === "all" ? all : filter === "fav" ? favorites : all.filter((i) => i.group === filter);
+      return {
+        ok: true,
+        matched: msg.offset ? [] : matched,
+        favorites: msg.offset || filter !== "all" || query ? [] : favorites,
+        results: page(shown),
+        total: shown.length,
+        groups,
+        favCount: favorites.length,
+      };
     }
 
     case "GET_ITEM_FULL": {
@@ -969,7 +1004,7 @@ async function handleMessage(
         if (msg.icon) next.icon = msg.icon; else delete next.icon;
       }
       await store.saveItem(next);
-      return { ok: true, item: summarize(store.getItemById(next.id) ?? next) };
+      return { ok: true, item: summaryOf(store.getItemById(next.id) ?? next) };
     }
 
     case "LIST_FOLDERS": {
