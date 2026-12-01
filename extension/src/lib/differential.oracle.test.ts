@@ -15,7 +15,18 @@ import {
   encryptTombstone,
   ENVELOPE_VERSION,
   splitMasterKey,
+  deriveMasterKey,
+  unwrapPinPayload,
+  wrapPinPayload,
+  validateKdfParams,
+  assertNoKdfDowngrade,
+  assertValidUuid,
 } from "./crypto.js";
+import { searchItems } from "./domain.js";
+import { generatePassphrase, generatePassword } from "./generator.js";
+import { importBitwardenJson, importGenericCsv, importOnePasswordJson, mergeEnteExport } from "./importers.js";
+import { decodeBase32Lenient } from "./totp.js";
+import { isValidRpIdForOrigin } from "./webauthn.js";
 import {
   isNeverFillUrl,
   matchItemsForUrl,
@@ -26,6 +37,8 @@ import {
 } from "./domain.js";
 import { effectiveTotpCode, generateTotpAt, parseOtpauthUri } from "./totp.js";
 import type {
+  KdfParams,
+  PinWrappedKey,
   AgentPolicy,
   EncryptedItem,
   ItemType,
@@ -306,6 +319,71 @@ async function callTsOracle(payload: Record<string, unknown>): Promise<OracleRes
           payload.never_fill_domains as string[],
         );
         return { ok: true, result: { ids: matched.map((i) => i.id) } };
+      }
+      case "derive_master_key": {
+        const mk = await deriveMasterKey(payload.password as string, payload.kdf as KdfParams);
+        return { ok: true, result: { master_key_b64: bytesToBase64(mk) } };
+      }
+      case "validate_kdf": {
+        validateKdfParams(payload.kdf as KdfParams);
+        return { ok: true, result: {} };
+      }
+      case "kdf_no_downgrade": {
+        assertNoKdfDowngrade(payload.pinned as KdfParams, payload.incoming as KdfParams);
+        return { ok: true, result: {} };
+      }
+      case "validate_uuid": {
+        assertValidUuid(payload.id as string);
+        return { ok: true, result: {} };
+      }
+      case "pin_unwrap": {
+        const pt = await unwrapPinPayload(payload.pin as string, payload.blob as PinWrappedKey);
+        return { ok: true, result: { payload_b64: bytesToBase64(pt) } };
+      }
+      case "open": {
+        const pt = await decryptAesGcm(
+          base64ToBytes(payload.key_b64 as string),
+          payload.nonce_b64 as string,
+          payload.ciphertext_b64 as string,
+          new TextEncoder().encode(payload.aad as string),
+        );
+        return { ok: true, result: { plaintext_b64: bytesToBase64(pt) } };
+      }
+      case "totp_decode_base32":
+        return { ok: true, result: { bytes_b64: bytesToBase64(decodeBase32Lenient(payload.secret as string)) } };
+      case "rp_id_valid":
+        return { ok: true, result: { valid: isValidRpIdForOrigin(payload.rp_id as string, payload.origin_host as string) } };
+      case "search_items": {
+        const found = searchItems(payload.items as VaultItem[], payload.query as string, Boolean(payload.include_trashed));
+        return { ok: true, result: { ids: found.map((i) => i.id) } };
+      }
+      case "generate_password": {
+        const o = payload.opts as Record<string, unknown>;
+        const g = generatePassword({
+          length: o.length as number, uppercase: o.uppercase as boolean, lowercase: o.lowercase as boolean,
+          digits: o.digits as boolean, symbols: o.symbols as boolean, minDigits: o.min_digits as number,
+          minSymbols: o.min_symbols as number, excludeAmbiguous: o.exclude_ambiguous as boolean,
+        });
+        return { ok: true, result: { value: g.value, entropy_bits: g.entropyBits } };
+      }
+      case "generate_passphrase": {
+        const o = payload.opts as Record<string, unknown>;
+        const g = generatePassphrase({
+          wordCount: o.word_count as number, separator: o.separator as string,
+          capitalize: o.capitalize as boolean, includeNumber: o.include_number as boolean,
+        });
+        return { ok: true, result: { value: g.value, entropy_bits: g.entropyBits } };
+      }
+      case "import_bitwarden":
+        return { ok: true, result: importBitwardenJson(payload.json as string, payload.now as string) };
+      case "import_onepassword":
+        return { ok: true, result: importOnePasswordJson(payload.json as string, payload.now as string) };
+      case "import_csv":
+        return { ok: true, result: importGenericCsv(payload.csv as string, payload.now as string) };
+      case "merge_ente": {
+        const items = structuredClone(payload.items as VaultItem[]);
+        const r = mergeEnteExport(items, payload.text as string, payload.now as string);
+        return { ok: true, result: { items, merged: r.merged, created: r.created, warnings: r.warnings } };
       }
       default:
         return { ok: false, error: `Unknown op: ${String(payload.op)}` };
@@ -1339,4 +1417,509 @@ describe("cross-runtime differential oracle (Rust core vs TypeScript extension v
     expect(cases).toBeGreaterThanOrEqual(4400);
     console.log(`[DIFF ORACLE] Domain/URI matching: ${cases} cases (seed=${seed}), 0 divergences`);
   }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// Corpus recorder (RECORD_CORPUS=1 PSL_FILE=/path/public_suffix_list.dat).
+// Freezes what the Rust core, the TypeScript extension and the Swift package do TODAY into
+// test-vectors/corpus-v1.jsonl + test-vectors/psl-v1.tsv, so the single Rust implementation
+// can later be held to exactly this behaviour. Every case lists which runtimes agreed with
+// the expected value and what the others returned instead.
+// ---------------------------------------------------------------------------
+type Impl = "rust" | "ts" | "swift";
+const SWIFT_OPS = new Set([
+  "split_master_key", "wrap_vault_key", "unwrap_vault_key", "encrypt_item", "encrypt_tombstone", "decrypt_entry",
+  "encrypt_attachment", "decrypt_attachment", "totp_generate", "totp_parse_uri", "domain_normalize",
+  "domain_match_rule", "domain_never_fill", "domain_match_items",
+]);
+
+/** Order-independent canonical form: drops null / undefined / empty-array members. */
+function canon(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canon);
+  if (v === null || typeof v !== "object") return v;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(v as object).sort()) {
+    const x = (v as Record<string, unknown>)[k];
+    if (x === undefined || x === null || (Array.isArray(x) && x.length === 0)) continue;
+    out[k] = canon(x);
+  }
+  return out;
+}
+
+function stripIds(items: unknown): unknown {
+  return (items as Array<Record<string, unknown>>).map(({ id: _id, ...rest }) => rest);
+}
+
+class PslReference {
+  private rules = new Set<string>();
+  private wild = new Set<string>();
+  private exc = new Set<string>();
+  readonly all: Array<{ kind: "rule" | "wild" | "exc"; ascii: string }> = [];
+  constructor(text: string) {
+    for (const raw of text.split("\n")) {
+      const line = raw.trim().split(/\s/)[0] ?? "";
+      if (!line || line.startsWith("//")) continue;
+      if (line.startsWith("!")) this.add("exc", line.slice(1));
+      else if (line.startsWith("*.")) this.add("wild", line.slice(2));
+      else this.add("rule", line);
+    }
+  }
+  private add(kind: "rule" | "wild" | "exc", unicode: string) {
+    // Only IDN labels need Punycode; never feed ASCII labels to the URL host parser ("0" would become "0.0.0.0").
+    // eslint-disable-next-line no-control-regex
+    const ascii = unicode.split(".").map((l) => (/^[\x00-\x7f]*$/.test(l) ? l : url.domainToASCII(l) || l)).join(".").toLowerCase();
+    (kind === "rule" ? this.rules : kind === "wild" ? this.wild : this.exc).add(ascii);
+    this.all.push({ kind, ascii });
+  }
+  /** eTLD+1 by the PSL algorithm (ICANN + PRIVATE sections, default rule `*`). */
+  registrable(host: string): string | null {
+    const labels = host.split(".");
+    let suffixLen = 1;
+    let exception = false;
+    for (let i = 0; i < labels.length; i++) {
+      if (this.exc.has(labels.slice(i).join("."))) {
+        suffixLen = labels.length - i - 1;
+        exception = true;
+        break;
+      }
+    }
+    if (!exception) {
+      for (let i = 0; i < labels.length; i++) {
+        const len = labels.length - i;
+        if (this.rules.has(labels.slice(i).join("."))) suffixLen = Math.max(suffixLen, len);
+        if (i + 1 < labels.length && this.wild.has(labels.slice(i + 1).join("."))) suffixLen = Math.max(suffixLen, len);
+      }
+    }
+    if (labels.length <= suffixLen) return null;
+    return labels.slice(labels.length - suffixLen - 1).join(".");
+  }
+}
+
+import url from "node:url";
+import zlib from "node:zlib";
+
+describe.runIf(process.env.RECORD_CORPUS === "1")("corpus recorder", () => {
+  let rust: SubprocessOracle;
+  let swift: SubprocessOracle;
+  beforeAll(() => {
+    const build = spawnSync("cargo", ["build", "--release", "-p", "flarepass-core", "--example", "vw_oracle"], {
+      cwd: VW_ROOT,
+      encoding: "utf8",
+    });
+    if (build.status !== 0) throw new Error(build.stderr);
+    rust = new SubprocessOracle("rust", path.join(VW_ROOT, "target/release/examples/vw_oracle"));
+    swift = new SubprocessOracle("swift", ensureOracleBinaries().swiftBin);
+  }, 600_000);
+  afterAll(async () => {
+    await Promise.all([rust?.close(), swift?.close()]);
+  });
+
+  async function runAll(req: Record<string, unknown>): Promise<Partial<Record<Impl, OracleResponse>>> {
+    const [r, t, s] = await Promise.all([
+      rust.call(req),
+      callTsOracle(req),
+      SWIFT_OPS.has(req.op as string) ? swift.call(req) : Promise.resolve(undefined),
+    ]);
+    return s ? { rust: r, ts: t, swift: s } : { rust: r, ts: t };
+  }
+
+  it("records corpus-v1", async () => {
+    const lines: string[] = [];
+    const tally = new Map<string, { cases: number; diverged: Record<string, number> }>();
+    const record = (
+      cat: string,
+      req: Record<string, unknown>,
+      outs: Partial<Record<Impl, OracleResponse>>,
+      project: (r: unknown) => unknown = (r) => r,
+      reference?: { ok: boolean; result?: unknown },
+    ) => {
+      const shown = (o: OracleResponse) => (o.ok ? canon(project(o.result)) : { error: o.error });
+      const expect = reference ?? (outs.rust!.ok ? { ok: true, result: canon(project(outs.rust!.result)) } : { ok: false });
+      const expStr = expect.ok ? stableStringify(expect.result) : "ERR";
+      const agree: string[] = [];
+      const diverge: Record<string, unknown> = {};
+      const t = tally.get(cat) ?? { cases: 0, diverged: {} };
+      t.cases++;
+      for (const [k, o] of Object.entries(outs) as Array<[Impl, OracleResponse]>) {
+        if ((o.ok ? stableStringify(canon(project(o.result))) : "ERR") === expStr) agree.push(k);
+        else {
+          diverge[k] = shown(o);
+          t.diverged[k] = (t.diverged[k] ?? 0) + 1;
+        }
+      }
+      tally.set(cat, t);
+      const line: Record<string, unknown> = { cat, req, expect, agree };
+      if (Object.keys(diverge).length) line.diverge = diverge;
+      lines.push(JSON.stringify(line));
+    };
+    const rng = new Rng(0x434f_5250); // "CORP"
+    const b64 = (b: Uint8Array) => bytesToBase64(b);
+    const producers: Impl[] = ["ts", "rust", "swift"];
+    const produce = async (who: Impl, req: Record<string, unknown>) =>
+      who === "ts" ? callTsOracle(req) : (who === "rust" ? rust : swift).call(req);
+
+    // --- KDF: Argon2id outputs (Swift has no Argon2id) -------------------------------------
+    const kdfShapes = [
+      [65_536, 3, 1], [65_536, 3, 4], [65_536, 4, 2], [65_536, 5, 3], [98_304, 3, 1], [131_072, 3, 4],
+    ] as const;
+    const passwords = ["correct-horse-battery-staple", "", "café", "café", "👨‍👩‍👧‍👦🔐", "日本語パスワード🔑", "x".repeat(1024), "\u0000 "];
+    for (let i = 0; i < 24; i++) {
+      const [m, t, p] = kdfShapes[i % kdfShapes.length]!;
+      const kdf = { algorithm: "argon2id", memory_kib: m, iterations: t, parallelism: p, salt_b64: b64(rng.bytes(rng.pick([16, 32, 64]))) };
+      const req = { op: "derive_master_key", password: passwords[i % passwords.length]!, kdf };
+      record("kdf", req, await runAll(req));
+    }
+    for (let i = 0; i < 80; i++) {
+      const kdf = {
+        algorithm: rng.pick(["argon2id", "argon2id", "argon2id", "argon2i", "ARGON2ID"]),
+        memory_kib: rng.pick([0, 65_535, 65_536, 131_072, 262_144, 262_145]),
+        iterations: rng.pick([0, 2, 3, 4, 20, 21]),
+        parallelism: rng.pick([0, 1, 4, 5]),
+        salt_b64: rng.pick([b64(rng.bytes(8)), b64(rng.bytes(15)), b64(rng.bytes(16)), b64(rng.bytes(32)), b64(rng.bytes(64)), b64(rng.bytes(65)), "not base64!"]),
+      };
+      record("kdf_policy", { op: "validate_kdf", kdf }, await runAll({ op: "validate_kdf", kdf }));
+      const pinned = { ...kdf, algorithm: "argon2id", memory_kib: rng.pick([65_536, 131_072]), iterations: rng.pick([3, 4]), parallelism: 1, salt_b64: b64(rng.bytes(32)) };
+      const req = { op: "kdf_no_downgrade", pinned, incoming: { ...kdf, salt_b64: b64(rng.bytes(32)) } };
+      record("kdf_policy", req, await runAll(req));
+    }
+
+    // --- HKDF split ---------------------------------------------------------------------
+    for (let i = 0; i < 120; i++) {
+      const req = { op: "split_master_key", master_key_b64: b64(i === 0 ? new Uint8Array(32) : rng.bytes(32)) };
+      record("split", req, await runAll(req));
+    }
+
+    // --- Wrapped vault keys made by each runtime (+ tampering) ---------------------------
+    for (let i = 0; i < 180; i++) {
+      const wrapKey = rng.bytes(32);
+      const vaultKey = rng.bytes(32);
+      const made = await produce(producers[i % 3]!, { op: "wrap_vault_key", wrap_key_b64: b64(wrapKey), vault_key_b64: b64(vaultKey) });
+      const wrapped = { ...(made.result as { wrapped: WrappedVaultKey }).wrapped };
+      let reference: { ok: boolean; result?: unknown } = { ok: true, result: { vault_key_b64: b64(vaultKey) } };
+      if (i % 6 === 5) {
+        const ct = base64ToBytes(wrapped.ciphertext_b64);
+        ct[rng.int(0, ct.length - 1)]! ^= 1 << rng.int(0, 7);
+        wrapped.ciphertext_b64 = b64(ct);
+        reference = { ok: false };
+      }
+      const req = { op: "unwrap_vault_key", wrap_key_b64: b64(wrapKey), wrapped, made_by: producers[i % 3] };
+      record("vault_key", req, await runAll(req), (r) => r, reference);
+    }
+
+    // --- Items and tombstones made by each runtime, decrypted by all ----------------------
+    const itemProjection = (r: unknown) => {
+      const { utf8_b64: _u, ...rest } = r as Record<string, unknown>;
+      return rest;
+    };
+    for (let i = 0; i < 450; i++) {
+      const vk = rng.bytes(32);
+      const who = producers[i % 3]!;
+      const revision = rng.pick([1, 2, 7, 1000, 2 ** 31, 2 ** 53 - 1]);
+      let req: Record<string, unknown>;
+      let reference: { ok: boolean; result?: unknown };
+      if (i % 5 === 4) {
+        const id = rng.uuid();
+        const deletedAt = rng.pick(BOUNDARY_TIMESTAMPS);
+        const made = await produce(who, { op: "encrypt_tombstone", vault_key_b64: b64(vk), item_id: id, revision, deleted_at: deletedAt });
+        req = { op: "decrypt_entry", vault_key_b64: b64(vk), encrypted: (made.result as { encrypted: EncryptedItem }).encrypted, made_by: who };
+        reference = { ok: true, result: canon({ kind: "tombstone", tombstone: { id, deleted_at: deletedAt } }) };
+      } else {
+        const item = randomVaultItem(rng, true);
+        if (rng.bool(0.2)) item.icon = rng.pick(["site", "key", "star"]);
+        const made = await produce(who, { op: "encrypt_item", vault_key_b64: b64(vk), item, revision, updated_at: item.updated_at });
+        if (!made.ok) throw new Error(`${who} encrypt_item failed: ${made.error}`);
+        req = { op: "decrypt_entry", vault_key_b64: b64(vk), encrypted: (made.result as { encrypted: EncryptedItem }).encrypted, made_by: who };
+        reference = { ok: true, result: canon({ kind: "item", item }) };
+      }
+      record("item_envelope", req, await runAll(req), itemProjection, reference);
+      // Every third envelope also gets an authenticated-data or ciphertext attack that must fail.
+      if (i % 3 === 0) {
+        const enc = { ...(req.encrypted as EncryptedItem) };
+        const attack = rng.int(0, 3);
+        if (attack === 0) enc.revision += 1;
+        else if (attack === 1) enc.deleted = !enc.deleted;
+        else if (attack === 2) enc.id = rng.uuid();
+        else {
+          const ct = base64ToBytes(enc.ciphertext_b64);
+          ct[0]! ^= 0x80;
+          enc.ciphertext_b64 = b64(ct);
+        }
+        const bad = { op: "decrypt_entry", vault_key_b64: b64(vk), encrypted: enc, made_by: who, attack };
+        record("item_envelope_attack", bad, await runAll(bad), itemProjection, { ok: false });
+      }
+    }
+
+    // --- Attachments ----------------------------------------------------------------------
+    for (let i = 0; i < 120; i++) {
+      const vk = rng.bytes(32);
+      const attId = rng.uuid();
+      const itemId = rng.uuid();
+      const pt = rng.bytes(rng.pick([0, 1, 16, 1000, 4096]));
+      const made = await produce(producers[i % 3]!, { op: "encrypt_attachment", vault_key_b64: b64(vk), att_id: attId, item_id: itemId, plaintext_b64: b64(pt) });
+      const { nonce_b64, ciphertext_b64 } = made.result as { nonce_b64: string; ciphertext_b64: string };
+      const swap = i % 4 === 3;
+      const req = { op: "decrypt_attachment", vault_key_b64: b64(vk), att_id: swap ? itemId : attId, item_id: swap ? attId : itemId, nonce_b64, ciphertext_b64, made_by: producers[i % 3] };
+      record("attachment", req, await runAll(req), (r) => r, swap ? { ok: false } : { ok: true, result: { plaintext_b64: b64(pt) } });
+    }
+
+    // --- Offline pending-op envelopes and PIN blobs (made by the extension) ---------------
+    for (let i = 0; i < 40; i++) {
+      const vk = rng.bytes(32);
+      const itemId = rng.uuid();
+      const aad = `vw-v1:pending-op:${itemId}`;
+      const pt = new TextEncoder().encode(JSON.stringify({ kind: "upsert", item: randomVaultItem(rng) }));
+      const { nonce_b64, ciphertext_b64 } = await encryptAesGcm(vk, pt, new TextEncoder().encode(aad));
+      const req = { op: "open", key_b64: b64(vk), nonce_b64, ciphertext_b64, aad: i % 5 === 4 ? `vw-v1:pending-op:${rng.uuid()}` : aad };
+      record("pending_op", req, await runAll(req), (r) => r, i % 5 === 4 ? { ok: false } : { ok: true, result: { plaintext_b64: b64(pt) } });
+    }
+    for (let i = 0; i < 6; i++) {
+      const pin = rng.pick(["1234", "0000", "pässwörd", "🔐🔐🔐🔐", "  12345  "]);
+      const payload = rng.bytes(rng.pick([32, 96]));
+      const blob = await wrapPinPayload(payload, pin);
+      const wrong = i >= 4;
+      const req = { op: "pin_unwrap", pin: wrong ? `${pin}x` : pin, blob };
+      record("pin", req, await runAll(req), (r) => r, wrong ? { ok: false } : { ok: true, result: { payload_b64: b64(payload) } });
+    }
+    for (let i = 0; i < 60; i++) {
+      const id = rng.pick([rng.uuid(), rng.uuid().toUpperCase(), rng.uuid().replace(/-/g, ""), `${rng.uuid()} `, "00000000-0000-0000-0000-000000000000", "g0000000-0000-4000-8000-000000000000", ""]);
+      record("uuid", { op: "validate_uuid", id }, await runAll({ op: "validate_uuid", id }));
+    }
+
+    // --- TOTP -----------------------------------------------------------------------------
+    for (let i = 0; i < 700; i++) {
+      const config = {
+        secret: i < 30 ? "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" : randomBase32Secret(rng, false),
+        digits: rng.pick([6, 6, 7, 8]),
+        period: rng.pick([15, 30, 30, 60]),
+        algorithm: rng.pick(ALGS),
+      };
+      const req = { op: "totp_generate", config, unix_seconds: BOUNDARY_UNIX_SECS[i % BOUNDARY_UNIX_SECS.length]! + rng.pick([0, 0, 1, -1]) * (i % 2), rollover_threshold: rng.pick([0, 5, 10]) };
+      if ((req.unix_seconds as number) < 0) req.unix_seconds = 0;
+      record("totp_generate", req, await runAll(req));
+    }
+    const otpUris = (r: Rng) => {
+      const issuer = r.pick(["GitHub", "Money X", "Ente%20Auth", "a%3Ab", "", "日本", "Bad%ZZ"]);
+      const account = r.pick(["nick@example.com", "nick%40example.com", "", "user:name", "%E2%9C%93"]);
+      const label = r.pick([`${issuer}:${account}`, account, `${issuer}%3A${account}`, ""]);
+      const params = [
+        `secret=${r.pick([randomBase32Secret(r, true).replace(/\s/g, ""), "", "JBSWY3DPEHPK3PXP", "jbswy3dpehpk3pxp", "1234"])}`,
+        r.bool(0.5) ? `issuer=${issuer}` : "",
+        r.bool(0.4) ? `digits=${r.pick(["6", "8", "7", "10", "x", "0"])}` : "",
+        r.bool(0.4) ? `period=${r.pick(["30", "60", "0", "-1", "abc", "86401"])}` : "",
+        r.bool(0.4) ? `algorithm=${r.pick(["SHA1", "SHA256", "SHA512", "sha256", "MD5"])}` : "",
+      ].filter(Boolean);
+      if (r.bool(0.2)) params.reverse();
+      return `${r.pick(["otpauth://totp/", "otpauth://totp/", "OTPAUTH://TOTP/", "otpauth://hotp/", "otpauth://totp"])}${label}?${params.join("&")}`;
+    };
+    for (let i = 0; i < 400; i++) {
+      const req = { op: "totp_parse_uri", uri: otpUris(rng) };
+      record("totp_parse", req, await runAll(req));
+    }
+    for (let i = 0; i < 200; i++) {
+      const req = { op: "totp_decode_base32", secret: i % 10 === 9 ? rng.pick(["", "1", "!!!!", "ABC=DEF"]) : randomBase32Secret(rng, true) };
+      record("totp_base32", req, await runAll(req));
+    }
+
+    // --- Domains --------------------------------------------------------------------------
+    const explicit = [...DOMAIN_POOL, ...NON_WEB_INPUTS];
+    for (let i = 0; i < 1200; i++) {
+      const req = { op: "domain_normalize", input: i < explicit.length ? explicit[i]! : randomDomainInput(rng) };
+      record("domain_normalize", req, await runAll(req));
+    }
+    for (let i = 0; i < 700; i++) {
+      const mode = URI_MODES[i % URI_MODES.length]!;
+      const host = rng.pick(DOMAIN_POOL);
+      const ruleUri =
+        mode === "regex"
+          ? rng.pick(["^https://.*\\.github\\.com/login$", "192\\.168\\.1\\.50:(8096|9000)", "(a+)+$", "(foo)\\1", "a".repeat(161), "[unclosed", "^https://money\\.x\\.com/"])
+          : rng.bool(0.6) ? `${rng.pick(["http://", "https://", ""])}${host}${rng.pick(["", ":8080", ":443"])}${rng.pick(["", "/", "/app"])}` : randomDomainInput(rng);
+      const target = rng.bool(0.5) ? `${rng.pick(["http://", "https://"])}${rng.pick([host, `sub.${host}`, `${host}.evil.com`, `evil${host}`])}${rng.pick(["", ":8080", ":443"])}${rng.pick(["/", "/app", "/app/x", "/apple"])}` : randomDomainInput(rng);
+      const req = { op: "domain_match_rule", rule: { uri: ruleUri, match_mode: mode }, target_url: target };
+      record("domain_match_rule", req, await runAll(req));
+    }
+    for (let i = 0; i < 250; i++) {
+      const req = { op: "domain_never_fill", target_url: randomDomainInput(rng), never_fill_domains: Array.from({ length: rng.int(0, 4) }, () => randomDomainInput(rng)) };
+      record("domain_never_fill", req, await runAll(req));
+    }
+    for (let i = 0; i < 300; i++) {
+      const host = rng.pick(["github.com", "money.x.com", "app.example.co.uk", "192.168.1.50", "[::1]", "sub.münchen.de", "evilgithub.com"]);
+      const port = rng.pick(["", ":8096", ":9000"]);
+      const targetUrl = `${rng.pick(["https://", "https://", "http://"])}${host}${port}/login`;
+      const items = Array.from({ length: rng.int(1, 8) }, () => {
+        const it = randomVaultItem(rng);
+        it.domains = [rng.pick([host, "github.com", "x.com", "example.co.uk"]), rng.pick(["münchen.de", "192.168.1.50", "co.uk"])];
+        if (rng.bool(0.5)) it.uris = [{ uri: rng.pick([targetUrl, `https://${host}${port}`, `https://${host}:9999`, host, "x.com"]), match_mode: rng.pick(URI_MODES) }];
+        else delete it.uris;
+        return it;
+      });
+      const req = { op: "domain_match_items", items, target_url: targetUrl, never_fill_domains: rng.bool(0.1) ? [host] : [] };
+      record("domain_match_items", req, await runAll(req));
+    }
+    const rpHosts = [...DOMAIN_POOL, "login.github.com", "github.com.evil.com", "x.com", "money.x.com", "github.io", "nick.github.io"];
+    for (let i = 0; i < 400; i++) {
+      const origin = rng.pick(rpHosts);
+      const parts = origin.split(".");
+      const rp = rng.bool(0.5) ? parts.slice(rng.int(0, Math.max(0, parts.length - 1))).join(".") : rng.pick([...rpHosts, "", ".github.com", "github.com.", "git hub.com", "github.com/x", "user@github.com"]);
+      const req = { op: "rp_id_valid", rp_id: rp, origin_host: origin };
+      record("rp_id", req, await runAll(req));
+    }
+    for (let i = 0; i < 250; i++) {
+      const items = Array.from({ length: rng.int(0, 8) }, () => randomVaultItem(rng));
+      const src = items.length ? rng.pick(items) : undefined;
+      const query = rng.pick([
+        "", " ", src?.title ?? "x", (src?.title ?? "x").slice(0, 3), (src?.title ?? "X").toUpperCase(), src?.username ?? "nick",
+        "github", "GITHUB", "Ångström", "CAFÉ", "😀", src?.tags?.[0] ?? "work",
+      ]);
+      const req = { op: "search_items", items, query, include_trashed: rng.bool(0.2) };
+      record("search", req, await runAll(req));
+    }
+
+    // --- Generator (outputs are random; length, alphabet size and entropy are not) ----------
+    const genProjection = (r: unknown) => ({ entropy_bits: (r as { entropy_bits: number }).entropy_bits, length: [...(r as { value: string }).value].length });
+    for (let i = 0; i < 60; i++) {
+      const opts = {
+        length: rng.pick([0, 5, 6, 8, 16, 20, 64, 128, 129, 1000]),
+        uppercase: rng.bool(0.8), lowercase: rng.bool(0.8), digits: rng.bool(0.8), symbols: rng.bool(0.6),
+        min_digits: rng.pick([0, 1, 2, 10]), min_symbols: rng.pick([0, 1, 2, 10]), exclude_ambiguous: rng.bool(0.3),
+      };
+      record("generator_password", { op: "generate_password", opts }, await runAll({ op: "generate_password", opts }), genProjection);
+    }
+    for (let i = 0; i < 30; i++) {
+      const opts = { word_count: rng.pick([0, 2, 3, 5, 8, 12, 13, 40]), separator: rng.pick(["-", " ", "", "::"]), capitalize: rng.bool(), include_number: rng.bool() };
+      const proj = (r: unknown) => ({ entropy_bits: (r as { entropy_bits: number }).entropy_bits, words: (r as { value: string }).value.split(opts.separator || /(?=[A-Z])/).length });
+      const entropyOnly = (r: unknown) => ({ entropy_bits: (r as { entropy_bits: number }).entropy_bits });
+      record("generator_passphrase", { op: "generate_passphrase", opts }, await runAll({ op: "generate_passphrase", opts }), opts.separator ? proj : entropyOnly);
+    }
+
+    // --- Importers ------------------------------------------------------------------------
+    const now = "2026-12-01T00:00:00.000Z";
+    const importProjection = (r: unknown) => ({ items: stripIds((r as { items: unknown }).items), warnings: (r as { warnings: unknown[] }).warnings.length });
+    for (let i = 0; i < 50; i++) {
+      const items = Array.from({ length: rng.int(0, 6) }, (_, j) => ({
+        id: rng.uuid(),
+        type: rng.pick([1, 1, 1, 2, 3, 4, 5, 9]),
+        name: rng.bool(0.9) ? randomString(rng) : undefined,
+        favorite: rng.bool(0.3),
+        folderId: rng.bool(0.4) ? "f1" : null,
+        notes: rng.bool(0.4) ? randomString(rng) : null,
+        creationDate: rng.bool(0.5) ? rng.pick(BOUNDARY_TIMESTAMPS) : undefined,
+        revisionDate: rng.bool(0.5) ? rng.pick(BOUNDARY_TIMESTAMPS) : undefined,
+        login: rng.bool(0.8)
+          ? {
+              username: rng.bool(0.8) ? randomString(rng) : null,
+              password: rng.bool(0.8) ? randomString(rng) : "",
+              totp: rng.pick([null, "", "JBSWY3DPEHPK3PXP", "jbsw y3dp-ehpk 3pxp==", "otpauth://totp/GitHub:nick?secret=JBSWY3DPEHPK3PXP&issuer=GitHub", "not base32 !!"]),
+              uris: Array.from({ length: rng.int(0, 3) }, () => ({ uri: rng.pick(["https://github.com/login", " androidapp://com.x ", "iosapp://com.y", "WWW.Example.co.uk", "", "mailto:a@b.c"]), match: rng.pick([null, 0, 1, 2, 3, 4, 5]) })),
+              fido2Credentials: j % 3 === 0 ? [{ credentialId: rng.pick(["b64.abc_-", rng.uuid(), "raw"]), rpId: "github.com", userHandle: "dXNlcg", userName: "nick", keyValue: "MIGH", counter: rng.pick(["0", "17", "x"]), creationDate: "2025-01-01T00:00:00Z" }] : [],
+            }
+          : undefined,
+      }));
+      const json = JSON.stringify({ encrypted: i === 49, folders: [{ id: "f1", name: "Work" }], items });
+      record("import_bitwarden", { op: "import_bitwarden", json, now }, await runAll({ op: "import_bitwarden", json, now }), importProjection);
+    }
+    for (let i = 0; i < 40; i++) {
+      const data = {
+        accounts: i === 39 ? undefined : [
+          {
+            vaults: [
+              {
+                attrs: { name: rng.pick(["Private", " Work ", ""]) },
+                items: Array.from({ length: rng.int(0, 5) }, () => ({
+                  favIndex: rng.pick([0, 1, undefined]),
+                  categoryUuid: rng.pick(["001", "003", "005"]),
+                  overview: { title: rng.bool(0.8) ? randomString(rng) : "", url: rng.pick(["https://github.com", "", undefined, "app.example.co.uk"]), urls: [{ url: rng.pick(["https://github.com/x", "https://money.x.com"]) }], tags: rng.bool(0.5) ? ["a", "a", "b"] : [] },
+                  details: {
+                    notesPlain: rng.bool(0.5) ? randomString(rng) : "",
+                    loginFields: [{ designation: "username", value: randomString(rng) }, { designation: "password", value: rng.pick(["", "pw"]) }],
+                    sections: [{ fields: [{ title: "otp", value: { totp: rng.pick(["otpauth://totp/A:b?secret=JBSWY3DPEHPK3PXP", "otpauth://totp/A?secret=", "", undefined]) } }] }],
+                  },
+                })),
+              },
+            ],
+          },
+        ],
+      };
+      const json = JSON.stringify(data);
+      record("import_onepassword", { op: "import_onepassword", json, now }, await runAll({ op: "import_onepassword", json, now }), importProjection);
+    }
+    const csvCell = (r: Rng) => {
+      const v = r.pick(["github", "https://github.com/login", "nick@example.com", "pa,ss", 'quote"d', "multi\nline", "", "  spaced  ", "JBSWY3DPEHPK3PXP", "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP", "Work", "café", "﻿bom"]);
+      return /[",\n]/.test(v) || r.bool(0.2) ? `"${v.replace(/"/g, '""')}"` : v;
+    };
+    for (let i = 0; i < 70; i++) {
+      const headers = rng.pick([
+        ["name", "url", "username", "password", "note"],
+        ["Title", "Website", "Email", "Password", "Notes", "TOTP", "Folder"],
+        ["login_name", "login_uri", "login_username", "login_password", "login_totp", "grouping"],
+        ["origin", "user", "pass"],
+        ["name", "url"],
+      ]);
+      const rows = Array.from({ length: rng.int(0, 6) }, () => headers.map(() => csvCell(rng)).join(","));
+      const csv = (rng.bool(0.2) ? "﻿" : "") + [headers.join(","), ...rows].join(rng.pick(["\n", "\r\n"])) + (rng.bool(0.5) ? "\n" : "");
+      record("import_csv", { op: "import_csv", csv, now }, await runAll({ op: "import_csv", csv, now }), importProjection);
+    }
+    for (let i = 0; i < 50; i++) {
+      const items = Array.from({ length: rng.int(0, 5) }, () => {
+        const it = randomVaultItem(rng);
+        it.title = rng.pick(["GitHub", "github ", "Money X", "Other", it.title]);
+        it.domains = [rng.pick(["github.com", "x.com", "example.co.uk"])];
+        it.username = rng.pick(["nick@example.com", "NICK@example.com ", undefined]);
+        if (rng.bool(0.7)) delete it.totp;
+        return it;
+      });
+      const text = Array.from({ length: rng.int(0, 5) }, () => rng.pick([otpUris(rng), "# comment", "", "steam://ABC", "otpauth://totp/GitHub:nick@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub"])).join(rng.pick(["\n", "\r\n"]));
+      const proj = (r: unknown) => {
+        const x = r as { items: VaultItem[]; merged: number; created: number; warnings: unknown[] };
+        return { items: stripIds(x.items), merged: x.merged, created: x.created, warnings: x.warnings.length };
+      };
+      record("import_ente", { op: "merge_ente", items, text, now }, await runAll({ op: "merge_ente", items, text, now }), proj);
+    }
+
+    // --- Write ----------------------------------------------------------------------------
+    const outDir = path.join(VW_ROOT, "test-vectors");
+    fs.writeFileSync(path.join(outDir, "corpus-v1.jsonl.gz"), zlib.gzipSync(`${lines.join("\n")}\n`, { level: 9 }));
+    const summary = [...tally].map(([cat, t]) => `${cat}\t${t.cases}\t${JSON.stringify(t.diverged)}`).join("\n");
+    fs.writeFileSync(path.join(outDir, "corpus-v1.summary.tsv"), `category\tcases\tdiverged_from_expected\n${summary}\n`);
+    console.log(`[CORPUS] ${lines.length} cases\n${summary}`);
+    expect(lines.length).toBeGreaterThanOrEqual(1000);
+  }, 1_800_000);
+
+  it("records psl-v1 (every Public Suffix List rule, all three runtimes vs the PSL algorithm)", async () => {
+    const pslPath = process.env.PSL_FILE;
+    if (!pslPath) throw new Error("PSL_FILE is required");
+    const text = fs.readFileSync(pslPath, "utf8");
+    const version = /\/\/ VERSION: (\S+)/.exec(text)?.[1] ?? "unknown";
+    const psl = new PslReference(text);
+    const rows: string[] = [`# psl-v1 — Public Suffix List ${version}; columns: input, expected site_group_key, runtimes that disagreed (name=value)`];
+    const diverged: Record<string, number> = {};
+    let n = 0;
+    const seen = new Set<string>();
+    for (const rule of psl.all) {
+      const base = rule.ascii;
+      const hosts =
+        rule.kind === "rule" ? [base, `fp-a.${base}`, `fp-b.fp-a.${base}`]
+          : rule.kind === "wild" ? [`fp-w.${base}`, `fp-a.fp-w.${base}`, `fp-b.fp-a.fp-w.${base}`]
+            : [base, `fp-a.${base}`];
+      for (const host of hosts) {
+        if (seen.has(host)) continue;
+        seen.add(host);
+        n++;
+        const expected = psl.registrable(host) ?? host;
+        const req = { op: "domain_normalize", input: host };
+        const outs = await runAll(req);
+        const bad: string[] = [];
+        for (const [k, o] of Object.entries(outs) as Array<[Impl, OracleResponse]>) {
+          const got = o.ok ? (o.result as { site_group_key: string | null }).site_group_key : `ERR`;
+          if (got !== expected) {
+            bad.push(`${k}=${got}`);
+            diverged[k] = (diverged[k] ?? 0) + 1;
+          }
+        }
+        rows.push(`${host}\t${expected}${bad.length ? `\t${bad.join("\t")}` : ""}`);
+      }
+    }
+    fs.writeFileSync(path.join(VW_ROOT, "test-vectors/psl-v1.tsv"), `${rows.join("\n")}\n`);
+    console.log(`[PSL] ${n} hosts from ${psl.all.length} rules (${version}); diverged: ${JSON.stringify(diverged)}`);
+    expect(n).toBeGreaterThan(20_000);
+  }, 1_800_000);
 });

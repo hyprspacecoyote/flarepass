@@ -386,11 +386,28 @@ impl From<&VaultItem> for VaultItemSummary {
     }
 }
 
+/// `String.prototype.trim` semantics (JS whitespace + line terminators, including U+FEFF),
+/// so values imported here match what browsers and spreadsheets consider blank.
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+                | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        )
+    })
+}
+
 /// Fast in-memory search over non-trashed vault items by title, domain, URI, username, or tag.
 pub fn search_items<'a>(items: &'a [VaultItem], query: &str) -> Vec<&'a VaultItem> {
-    let q = query.trim().to_ascii_lowercase();
+    search_items_with_trashed(items, query, false)
+}
+
+/// [`search_items`], optionally including trashed items (the Trash view searches those).
+pub fn search_items_with_trashed<'a>(items: &'a [VaultItem], query: &str, include_trashed: bool) -> Vec<&'a VaultItem> {
+    let q = js_trim(query).to_lowercase();
     if q.is_empty() {
-        let mut all: Vec<&'a VaultItem> = items.iter().filter(|i| !i.is_trashed()).collect();
+        let mut all: Vec<&'a VaultItem> = items.iter().filter(|i| include_trashed || !i.is_trashed()).collect();
         all.sort_by(|a, b| {
             b.favorite
                 .cmp(&a.favorite)
@@ -402,23 +419,23 @@ pub fn search_items<'a>(items: &'a [VaultItem], query: &str) -> Vec<&'a VaultIte
 
     let mut scored: Vec<(u8, &'a VaultItem)> = items
         .iter()
-        .filter(|i| !i.is_trashed())
+        .filter(|i| include_trashed || !i.is_trashed())
         .filter_map(|item| {
-            let title_lc = item.title.to_ascii_lowercase();
+            let title_lc = item.title.to_lowercase();
             let score = if title_lc == q {
                 4
             } else if title_lc.starts_with(&q) {
                 3
             } else if title_lc.contains(&q)
-                || item.domains.iter().any(|d| d.to_ascii_lowercase().contains(&q))
-                || item.uris.iter().any(|u| u.uri.to_ascii_lowercase().contains(&q))
+                || item.domains.iter().any(|d| d.to_lowercase().contains(&q))
+                || item.uris.iter().any(|u| u.uri.to_lowercase().contains(&q))
             {
                 2
             } else if item
                 .username
                 .as_deref()
-                .is_some_and(|u| u.to_ascii_lowercase().contains(&q))
-                || item.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                .is_some_and(|u| u.to_lowercase().contains(&q))
+                || item.tags.iter().any(|t| t.to_lowercase().contains(&q))
             {
                 1
             } else {

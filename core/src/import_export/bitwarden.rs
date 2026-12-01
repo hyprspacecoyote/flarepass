@@ -16,6 +16,15 @@ pub struct BitwardenImportReport {
     pub warnings: Vec<String>,
 }
 
+fn untitled() -> String {
+    "Untitled".to_string()
+}
+
+/// Bitwarden writes `"name": null` for some item types; treat it like a missing name.
+fn null_as_untitled<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(untitled))
+}
+
 #[derive(Debug, Deserialize)]
 struct BwExport {
     #[serde(default)]
@@ -39,6 +48,7 @@ struct BwItem {
     id: Option<String>,
     #[serde(rename = "type")]
     item_type: u8,
+    #[serde(default = "untitled", deserialize_with = "null_as_untitled")]
     name: String,
     #[serde(default)]
     notes: Option<String>,

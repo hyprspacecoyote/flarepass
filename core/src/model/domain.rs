@@ -131,6 +131,39 @@ pub fn site_group_key(input: &str) -> Option<String> {
     }
 }
 
+/// WebAuthn §5.1.3 relying-party check: `rp_id` must be a registrable domain (not a bare
+/// public suffix such as `co.uk` or `github.io`) equal to, or a parent of, `origin_host`.
+/// `localhost` and IP origins only accept an exactly equal `rp_id`.
+pub fn is_valid_rp_id_for_origin(rp_id: &str, origin_host: &str) -> bool {
+    if rp_id.is_empty() || origin_host.is_empty() {
+        return false;
+    }
+    if rp_id.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\' | ':' | '\0'..='\u{1f}'))
+        || rp_id.starts_with('.')
+        || rp_id.ends_with("..")
+    {
+        return false;
+    }
+    let canon = |raw: &str| -> Option<String> {
+        let url = Url::parse(&format!("https://{raw}")).ok()?;
+        Some(url.host_str()?.to_ascii_lowercase().trim_end_matches('.').to_string())
+    };
+    let (Some(rp), Some(host)) = (canon(rp_id), canon(origin_host)) else {
+        return false;
+    };
+    if rp.is_empty() || host.is_empty() || rp.starts_with('.') || host.starts_with('.') {
+        return false;
+    }
+    let unbracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(&host);
+    if host == "localhost" || unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return rp == host;
+    }
+    if psl::domain_str(&rp).is_none() {
+        return false;
+    }
+    rp == host || host.ends_with(&format!(".{rp}"))
+}
+
 /// Normalizes a URL or host:port while preserving explicit non-default ports
 /// (e.g. `http://192.168.1.50:8096/web` -> `192.168.1.50:8096`, `https://github.com:443/` -> `github.com`).
 pub fn normalize_host_with_port(input: &str) -> Option<String> {

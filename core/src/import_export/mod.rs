@@ -1,5 +1,7 @@
 pub mod bitwarden;
+pub mod csv;
 pub mod ente;
+pub mod onepassword;
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +10,36 @@ use crate::crypto::{
 };
 use crate::error::{Result, VaultError};
 use crate::model::VaultItem;
+
+/// Items produced by an importer plus per-row warnings (a bad row never aborts the import).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    pub items: Vec<VaultItem>,
+    pub warnings: Vec<String>,
+}
+
+pub use crate::model::js_trim;
+
+/// A TOTP cell that is either an `otpauth://` URI or a bare base32 secret.
+pub(crate) fn loose_totp(raw: &str) -> Result<crate::model::TotpConfig> {
+    if raw.starts_with("otpauth://") {
+        return crate::totp::parse_otpauth_uri(raw);
+    }
+    crate::totp::decode_base32_lenient(raw)?;
+    let secret: String = raw
+        .chars()
+        .filter(|c| !(c.is_whitespace() || *c == '=' || *c == '-' || *c == '\u{feff}'))
+        .flat_map(char::to_uppercase)
+        .collect();
+    Ok(crate::model::TotpConfig {
+        secret,
+        issuer: None,
+        account: None,
+        digits: 6,
+        period: 30,
+        algorithm: crate::model::TotpAlgorithm::Sha1,
+    })
+}
 
 pub const BACKUP_FORMAT: &str = "flarepass-backup-v1";
 

@@ -37,6 +37,9 @@ declare module "node:child_process" {
 declare module "node:fs" {
   const fs: {
     existsSync(p: string): boolean;
+    readFileSync(p: string, encoding: "utf8"): string;
+    readFileSync(p: string): Uint8Array;
+    writeFileSync(p: string, data: string | Uint8Array): void;
   };
   export default fs;
 }
@@ -52,6 +55,9 @@ declare module "node:path" {
 
 declare module "node:url" {
   export function fileURLToPath(url: string): string;
+  export function domainToASCII(domain: string): string;
+  const url: { domainToASCII(domain: string): string };
+  export default url;
 }
 
 interface Buffer extends Uint8Array {
@@ -68,3 +74,11 @@ declare var Buffer: {
 declare var process: {
   env: Record<string, string | undefined>;
 };
+
+declare module "node:zlib" {
+  const zlib: {
+    gzipSync(data: string | Uint8Array, opts?: { level?: number }): Uint8Array;
+    gunzipSync(data: Uint8Array): Buffer;
+  };
+  export default zlib;
+}
