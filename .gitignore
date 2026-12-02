@@ -15,3 +15,4 @@ fuzz/corpus/
 fuzz/artifacts/
 fuzz/coverage/
 extension/bench/last-run.json
+fuzz/Cargo.lock

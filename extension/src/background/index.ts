@@ -7,7 +7,6 @@ import {
   initCore,
   isNeverFillUrl,
   isValidRpIdForOrigin,
-  mergeEnteExport,
   normalizeHost,
   normalizeHostWithPort,
   normalizeServerOrigin,
@@ -653,7 +652,11 @@ async function handleContentAutofillMessage(
       const existing = store.getItemById(msg.existingId);
       // Require full matchItemsForUrl (scheme/never-fill/trashed) AND exact host match for updates.
       if (existing && itemMatchesExactHost(existing, pageUrl, settings.never_fill_domains)) {
-        await store.saveItem({ ...existing, username: username || existing.username, password });
+        // Checked again on the item as it is when written: its sites may have changed meanwhile.
+        await store.updateItem(existing.id, (current) => {
+          if (!itemMatchesExactHost(current, pageUrl, settings.never_fill_domains)) throw new Error("Item does not match exact host");
+          return { ...current, username: username || current.username, password };
+        });
         return { ok: true };
       }
       return { ok: false, error: "Item does not match exact host" };
@@ -922,28 +925,6 @@ async function handleMessage(
       };
     }
 
-    case "GET_ITEM_FULL": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const item = store.getItemById(String(msg.id ?? ""));
-      if (!item) return { ok: false, error: "Item not found" };
-      const settings = await loadSettings();
-      let totp:
-        | { code: string; next_code: string; remaining_seconds: number; period: number; rolledOver: boolean; effectiveCode: string }
-        | undefined;
-      if (item.totp) {
-        const t = totpNow(item.totp, settings.totp_rollover_seconds);
-        totp = {
-          code: t.code,
-          next_code: t.next_code,
-          remaining_seconds: t.remaining_seconds,
-          period: t.period,
-          rolledOver: t.rolled_over,
-          effectiveCode: t.effective_code,
-        };
-      }
-      return { ok: true, item, totp };
-    }
-
     case "GET_ITEM_SECRET": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const item = store.getItemById(String(msg.id ?? ""));
@@ -1002,17 +983,21 @@ async function handleMessage(
     case "UPDATE_ITEM_META": {
       // Changes only organization fields, so the popup never handles secrets to edit them.
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const existing = store.getItemById(String(msg.id ?? ""));
-      if (!existing) return { ok: false, error: "Item not found" };
-      let next: VaultItem = { ...existing };
-      if (typeof msg.favorite === "boolean") next.favorite = msg.favorite;
-      if (msg.folder === null || typeof msg.folder === "string") next = withFolder(next, msg.folder || null);
-      if (typeof msg.portOnly === "boolean") next = withPortScope(next, msg.portOnly);
-      if (msg.icon === null || (typeof msg.icon === "string" && /^[a-z]{2,12}$/.test(msg.icon))) {
-        if (msg.icon) next.icon = msg.icon; else delete next.icon;
-      }
-      await store.saveItem(next);
-      return { ok: true, item: summaryOf(store.getItemById(next.id) ?? next) };
+      const id = String(msg.id ?? "");
+      if (!store.getItemById(id)) return { ok: false, error: "Item not found" };
+      let saved: VaultItem | null = null;
+      await store.updateItem(id, (existing) => {
+        let next: VaultItem = { ...existing };
+        if (typeof msg.favorite === "boolean") next.favorite = msg.favorite;
+        if (msg.folder === null || typeof msg.folder === "string") next = withFolder(next, msg.folder || null);
+        if (typeof msg.portOnly === "boolean") next = withPortScope(next, msg.portOnly);
+        if (msg.icon === null || (typeof msg.icon === "string" && /^[a-z]{2,12}$/.test(msg.icon))) {
+          if (msg.icon) next.icon = msg.icon; else delete next.icon;
+        }
+        saved = next;
+        return next;
+      });
+      return { ok: true, item: summaryOf(store.getItemById(id) ?? saved!) };
     }
 
     case "LIST_FOLDERS": {
@@ -1023,12 +1008,6 @@ async function handleMessage(
         if (f && !i.trashed_at) folders.add(f);
       }
       return { ok: true, folders: [...folders].sort((a, b) => a.localeCompare(b)) };
-    }
-
-    case "SAVE_ITEM": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      await store.saveItem(msg.item as VaultItem);
-      return { ok: true };
     }
 
     case "TRASH_ITEM": {
@@ -1093,32 +1072,6 @@ async function handleMessage(
     case "CAPTURE_TAB_QR": {
       const dataUrl = await chrome.tabs.captureVisibleTab({ format: "png" });
       return { ok: true, dataUrl };
-    }
-
-    case "UPLOAD_ATTACHMENT": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const bytes = Uint8Array.from(atob(String(msg.dataB64 ?? "")), (c) => c.charCodeAt(0));
-      const meta = await store.uploadAttachment(
-        String(msg.itemId ?? ""),
-        String(msg.filename ?? "file.bin"),
-        String(msg.mimeType ?? "application/octet-stream"),
-        bytes,
-      );
-      return { ok: true, meta };
-    }
-
-    case "DOWNLOAD_ATTACHMENT": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const bytes = await store.downloadAttachment(String(msg.itemId ?? ""), String(msg.attId ?? ""));
-      let bin = "";
-      for (const b of bytes) bin += String.fromCharCode(b);
-      return { ok: true, dataB64: btoa(bin) };
-    }
-
-    case "DELETE_ATTACHMENT": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      await store.removeAttachment(String(msg.itemId ?? ""), String(msg.attId ?? ""));
-      return { ok: true };
     }
 
     case "IMPORT_BITWARDEN": {
@@ -1189,12 +1142,8 @@ async function handleMessage(
 
     case "IMPORT_ENTE": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const items = store.getItems().map((i) => ({ ...i }));
-      const beforeIds = new Set(items.map((i) => i.id));
-      const beforeTotp = new Map(items.map((i) => [i.id, Boolean(i.totp)]));
-      const summary = mergeEnteExport(items, String(msg.text ?? ""));
-      await store.saveItems(items.filter((item) => !beforeIds.has(item.id) || (item.totp && !beforeTotp.get(item.id))));
-      return { ok: true, ...summary };
+      // Counts only: the popup never receives item contents.
+      return { ok: true, ...(await store.importEnte(String(msg.text ?? ""))) };
     }
 
     case "PASSKEY_PROMPT_INFO": {
@@ -1333,10 +1282,10 @@ async function handlePasskeyMessage(
 
     const nowIso = new Date().toISOString();
     if (existing) {
-      await store.saveItem({
-        ...existing,
-        passkeys: [...(existing.passkeys ?? []), created.record],
-        updated_at: nowIso,
+      await store.updateItem(existing.id, (current) => {
+        // Checked again on the item as it is when written: it may have been trashed meanwhile.
+        if (!store.matchForUrl(`https://${rpId}`).some((i) => i.id === current.id)) throw new Error("Login no longer matches this site");
+        return { ...current, passkeys: [...(current.passkeys ?? []), created.record], updated_at: nowIso };
       });
     } else {
       await store.saveItem({

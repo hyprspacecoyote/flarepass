@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use flarepass_core::{
     UnlockedKeys, VaultItem,
-    sync::{LocalVaultState, PendingOp, Push, PutItemRequest, SyncEngine},
+    sync::{Landed, LocalVaultState, PendingOp, Push, PutItemRequest, SyncEngine},
 };
 use zeroize::Zeroizing;
 
@@ -66,14 +66,40 @@ pub fn decrypt_op(keys: &UnlockedKeys, row: &PendingRow) -> Option<QueuedOp> {
     serde_json::from_slice::<QueuedOp>(&pt).ok()
 }
 
-pub fn hydrate_pending_deletes(conn: &Connection, keys: &UnlockedKeys) -> HashSet<String> {
-    let Ok(rows) = load_rows(conn) else {
-        return HashSet::new();
-    };
-    rows.iter()
-        .filter(|row| matches!(decrypt_op(keys, row), Some(QueuedOp::Delete { .. })))
-        .map(|row| row.item_id.clone())
-        .collect()
+/// What the queue shows on top of the server copy: items deleted offline, and the item each
+/// queued edit saves.
+pub fn hydrate_overlay(conn: &Connection, keys: &UnlockedKeys) -> (HashSet<String>, HashMap<String, VaultItem>) {
+    let (mut deletes, mut staged) = (HashSet::new(), HashMap::new());
+    for row in load_rows(conn).unwrap_or_default() {
+        match decrypt_op(keys, &row) {
+            Some(QueuedOp::Delete { .. }) => {
+                deletes.insert(row.item_id);
+            }
+            Some(QueuedOp::Upsert { item, .. }) => {
+                staged.insert(row.item_id, item);
+            }
+            None => {}
+        }
+    }
+    (deletes, staged)
+}
+
+/// The op still queued for `item_id`, if any.
+pub fn queued_op(conn: &Connection, keys: &UnlockedKeys, item_id: &str) -> Option<QueuedOp> {
+    queued_row(conn, keys, item_id).map(|(_, op)| op)
+}
+
+/// The op still queued for `item_id` and its `op_id`, if any (an unreadable op counts as none).
+pub fn queued_row(conn: &Connection, keys: &UnlockedKeys, item_id: &str) -> Option<(String, QueuedOp)> {
+    let row = conn
+        .query_row(
+            "SELECT op_id, nonce_b64, ciphertext_b64 FROM pending_ops WHERE item_id = ?1",
+            params![item_id],
+            |r| Ok(PendingRow { item_id: item_id.to_string(), op_id: r.get(0)?, nonce_b64: r.get(1)?, ciphertext_b64: r.get(2)? }),
+        )
+        .optional()
+        .ok()??;
+    Some((row.op_id.clone(), decrypt_op(keys, &row)?))
 }
 
 pub fn enqueue(conn: &Connection, keys: &UnlockedKeys, item_id: &str, op: &QueuedOp) -> Result<(), String> {
@@ -137,10 +163,10 @@ pub fn delete_op(conn: &Connection, row: &PendingRow) {
     let _ = conn.execute("DELETE FROM pending_ops WHERE item_id = ?1 AND op_id = ?2", params![row.item_id, row.op_id]);
 }
 
-/// After an earlier op for `item_id` landed, moves the base of the op still queued for it to the
-/// state that now is on the server (`base_revision`, `base`), so this device's own write is not
-/// later mistaken for another device's change.
-pub fn rebase(conn: &Connection, keys: &UnlockedKeys, item_id: &str, base_revision: u64, base: Option<VaultItem>) -> Result<(), String> {
+/// After an earlier op for `item_id` landed, moves the base of the op still queued for it as the
+/// core decides (`SyncEngine::rebase_queued`): onto this device's own write when it went out as
+/// queued, otherwise onto the earlier edit, so the next flush merges with what is on the server.
+pub fn rebase(conn: &Connection, keys: &UnlockedKeys, item_id: &str, landed: Landed) -> Result<(), String> {
     let row = conn
         .query_row(
             "SELECT op_id, nonce_b64, ciphertext_b64 FROM pending_ops WHERE item_id = ?1",
@@ -158,20 +184,31 @@ pub fn rebase(conn: &Connection, keys: &UnlockedKeys, item_id: &str, base_revisi
         .map_err(|e| e.to_string())?;
     let Some(op) = row.and_then(|row| decrypt_op(keys, &row)) else { return Ok(()) };
     let rebased = match op {
-        QueuedOp::Upsert { item, .. } => QueuedOp::Upsert { base_revision, base, item },
-        QueuedOp::Delete { item_id, deleted_at, .. } => QueuedOp::Delete { base_revision, item_id, deleted_at },
+        QueuedOp::Upsert { base_revision, base, item } => {
+            let (rev, base) = SyncEngine::rebase_queued(landed, Some(base_revision), base);
+            QueuedOp::Upsert { base_revision: rev.unwrap_or(base_revision), base, item }
+        }
+        QueuedOp::Delete { base_revision, item_id, deleted_at } => {
+            let (rev, _) = SyncEngine::rebase_queued(landed, Some(base_revision), None);
+            QueuedOp::Delete { base_revision: rev.unwrap_or(base_revision), item_id, deleted_at }
+        }
     };
-    delete_all(conn, item_id);
-    enqueue(conn, keys, item_id, &rebased)
-}
-
-fn delete_all(conn: &Connection, item_id: &str) {
-    let _ = conn.execute("DELETE FROM pending_ops WHERE item_id = ?1", params![item_id]);
+    // One transaction: if writing the rebased op fails, the queued op stays as it was.
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM pending_ops WHERE item_id = ?1", params![item_id]).map_err(|e| e.to_string())?;
+    enqueue(&tx, keys, item_id, &rebased)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Whether an edit to `item_id` is still queued.
 pub fn has(conn: &Connection, item_id: &str) -> bool {
     conn.query_row("SELECT 1 FROM pending_ops WHERE item_id = ?1", params![item_id], |_| Ok(())).is_ok()
+}
+
+/// A planned flush: the requests to send, and whether the op goes out as queued (`direct`).
+pub struct FlushPlan {
+    pub pushes: Vec<(String, PutItemRequest, Option<VaultItem>)>,
+    pub direct: bool,
 }
 
 /// Plans the server PUT(s) required to flush `op` against `vault_state`: the shared
@@ -181,7 +218,7 @@ pub fn plan_pushes(
     vault_state: &LocalVaultState,
     item_id: &str,
     op: QueuedOp,
-) -> Result<Vec<(String, PutItemRequest, Option<VaultItem>)>, String> {
+) -> Result<FlushPlan, String> {
     let now = Utc::now().to_rfc3339();
     let (base_rev, pending) = match op {
         QueuedOp::Upsert { base_revision, base, item } => (
@@ -193,8 +230,9 @@ pub fn plan_pushes(
             PendingOp::Delete { item_id: id, deleted_at },
         ),
     };
+    let direct = SyncEngine::unchanged_since(vault_state, item_id, Some(base_rev));
     let rev = |id: &str| vault_state.revisions.get(id).copied().unwrap_or(0);
-    SyncEngine::plan_flush(vault_state, item_id, pending, Some(base_rev), &now)
+    let pushes = SyncEngine::plan_flush(vault_state, item_id, pending, Some(base_rev), &now)
         .into_iter()
         .map(|push| match push {
             Push::Upsert { mut item } => {
@@ -207,5 +245,151 @@ pub fn plan_pushes(
                 Ok((id, req, None))
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(FlushPlan { pushes, direct })
+}
+
+/// What landed for `item_id` after every push of a plan succeeded.
+pub fn landed(item_id: &str, predecessor: &QueuedOp, plan: &FlushPlan) -> Landed {
+    let wrote = plan.pushes.iter().rev().find(|(id, _, _)| id == item_id);
+    match (plan.direct, wrote) {
+        (true, Some((_, req, item))) => Landed::AsQueued { revision: req.item_revision, item: item.clone() },
+        _ => Landed::Resolved {
+            predecessor: match predecessor {
+                QueuedOp::Upsert { item, .. } => Some(item.clone()),
+                QueuedOp::Delete { .. } => None,
+            },
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_ops (
+               item_id TEXT PRIMARY KEY, op_id TEXT NOT NULL,
+               nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, queued_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn keys() -> UnlockedKeys {
+        UnlockedKeys::from_parts([0x11; 32], [0x22; 32])
+    }
+
+    fn queued(conn: &Connection, keys: &UnlockedKeys, id: &str) -> QueuedOp {
+        let rows = load_rows(conn).unwrap();
+        let row = rows.iter().find(|r| r.item_id == id).expect("queued");
+        decrypt_op(keys, row).unwrap()
+    }
+
+    fn upsert(op: QueuedOp) -> (u64, Option<VaultItem>, VaultItem) {
+        match op {
+            QueuedOp::Upsert { base_revision, base, item } => (base_revision, base, item),
+            QueuedOp::Delete { .. } => panic!("expected an upsert"),
+        }
+    }
+
+    /// The server row is `item` at revision `rev`.
+    fn server(item: &VaultItem, rev: u64) -> LocalVaultState {
+        let mut state = LocalVaultState::default();
+        state.revisions.insert(item.id.clone(), rev);
+        state.items.insert(item.id.clone(), item.clone());
+        state
+    }
+
+    #[test]
+    fn a_second_edit_keeps_the_first_edits_base() {
+        let (conn, keys) = (db(), keys());
+        let base = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        let mut first = base.clone();
+        first.notes = Some("first".into());
+        enqueue(&conn, &keys, &base.id, &QueuedOp::Upsert { base_revision: 1, base: Some(base.clone()), item: first.clone() }).unwrap();
+        let mut second = first.clone();
+        second.notes = Some("second".into());
+        enqueue(&conn, &keys, &base.id, &QueuedOp::Upsert { base_revision: 2, base: Some(first.clone()), item: second.clone() }).unwrap();
+        assert_eq!(count(&conn), 1);
+        assert_eq!(upsert(queued(&conn, &keys, &base.id)), (1, Some(base), second));
+    }
+
+    #[test]
+    fn delete_op_removes_only_the_op_that_was_pushed() {
+        let (conn, keys) = (db(), keys());
+        let item = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        enqueue(&conn, &keys, &item.id, &QueuedOp::Upsert { base_revision: 1, base: None, item: item.clone() }).unwrap();
+        let pushed = load_rows(&conn).unwrap().remove(0);
+        // Queued again while the first one was being pushed.
+        enqueue(&conn, &keys, &item.id, &QueuedOp::Upsert { base_revision: 1, base: None, item: item.clone() }).unwrap();
+        delete_op(&conn, &pushed);
+        assert!(has(&conn, &item.id));
+        let newer = load_rows(&conn).unwrap().remove(0);
+        delete_op(&conn, &newer);
+        assert!(!has(&conn, &item.id));
+    }
+
+    #[test]
+    fn a_newer_edit_goes_out_directly_after_its_predecessor_landed_as_queued() {
+        let (conn, keys) = (db(), keys());
+        let base = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        let mut first = base.clone();
+        first.notes = Some("first".into());
+        let op = QueuedOp::Upsert { base_revision: 1, base: Some(base.clone()), item: first.clone() };
+        let plan = plan_pushes(&keys, &server(&base, 1), &base.id, op.clone()).unwrap();
+        assert!(plan.direct);
+        let landed = landed(&base.id, &op, &plan);
+        let (_, req, pushed) = &plan.pushes[0];
+        assert_eq!(landed, Landed::AsQueued { revision: 2, item: pushed.clone() });
+        assert_eq!(req.item_revision, 2);
+
+        let mut second = first.clone();
+        second.notes = Some("second".into());
+        enqueue(&conn, &keys, &base.id, &QueuedOp::Upsert { base_revision: 1, base: Some(base.clone()), item: second.clone() }).unwrap();
+        rebase(&conn, &keys, &base.id, landed).unwrap();
+        let (rev, rebased_base, _) = upsert(queued(&conn, &keys, &base.id));
+        assert_eq!((rev, rebased_base.as_ref()), (2, pushed.as_ref()));
+
+        // The server now holds what landed: the newer edit goes out as it is.
+        let next = plan_pushes(&keys, &server(pushed.as_ref().unwrap(), 2), &base.id, queued(&conn, &keys, &base.id)).unwrap();
+        assert!(next.direct);
+        assert_eq!(next.pushes[0].2.as_ref().unwrap().notes.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_newer_edit_keeps_another_devices_change_merged_into_its_predecessor() {
+        let (conn, keys) = (db(), keys());
+        let base = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        let mut first = base.clone();
+        first.notes = Some("first".into());
+        // Another device renamed the item: the server is at revision 2.
+        let mut renamed = base.clone();
+        renamed.title = "Renamed on phone".into();
+        renamed.updated_at = "2026-12-01T01:00:00Z".into();
+        let op = QueuedOp::Upsert { base_revision: 1, base: Some(base.clone()), item: first.clone() };
+        let plan = plan_pushes(&keys, &server(&renamed, 2), &base.id, op.clone()).unwrap();
+        assert!(!plan.direct);
+        let merged = plan.pushes[0].2.clone().unwrap();
+        assert_eq!((merged.title.as_str(), merged.notes.as_deref()), ("Renamed on phone", Some("first")));
+        let landed = landed(&base.id, &op, &plan);
+        assert_eq!(landed, Landed::Resolved { predecessor: Some(first.clone()) });
+
+        // While the merge was pushed, the user edited what they saw (the first edit) again.
+        let mut second = first.clone();
+        second.notes = Some("second".into());
+        enqueue(&conn, &keys, &base.id, &QueuedOp::Upsert { base_revision: 1, base: Some(base.clone()), item: second.clone() }).unwrap();
+        rebase(&conn, &keys, &base.id, landed).unwrap();
+        let (rev, rebased_base, _) = upsert(queued(&conn, &keys, &base.id));
+        assert_eq!((rev, rebased_base), (1, Some(first)));
+
+        // Flushing it against the merged server state keeps the rename.
+        let next = plan_pushes(&keys, &server(&merged, 3), &base.id, queued(&conn, &keys, &base.id)).unwrap();
+        assert!(!next.direct);
+        let out = next.pushes[0].2.clone().unwrap();
+        assert_eq!((out.title.as_str(), out.notes.as_deref()), ("Renamed on phone", Some("second")));
+    }
 }

@@ -1,7 +1,7 @@
 // Orderings of offline edits, pulls, 409s, 503s and direct saves against a mock Worker, driving
 // the real ExtensionVaultStore. From review round 4.
 import { describe, expect, it } from "vitest";
-import { bytesToBase64, callCore, randomBytes } from "./core.js";
+import { bytesToBase64, callCore, importBitwardenJson, randomBytes } from "./core.js";
 import type { EncryptedItem, VaultItem } from "./types.js";
 import { ExtensionVaultStore } from "./vault.js";
 
@@ -13,9 +13,10 @@ const dec = (key: Uint8Array, e: EncryptedItem) => callCore<unknown>({ op: "decr
 
 function setup() {
   const local: Record<string, unknown> = {}, session: Record<string, unknown> = {};
+  const hooks = { onLocalSet: null as null | ((batch: Record<string, unknown>) => void), onLocalGet: null as null | ((k: unknown) => void) };
   const area = (s: Record<string, unknown>) => ({
-    get: async (k: string | string[] | null) => { if (k === null) return { ...s }; const ks = Array.isArray(k) ? k : [k]; const o: Record<string, unknown> = {}; for (const x of ks) if (x in s) o[x] = s[x]; return o; },
-    set: async (i: Record<string, unknown>) => { Object.assign(s, JSON.parse(JSON.stringify(i))); },
+    get: async (k: string | string[] | null) => { if (s === local) hooks.onLocalGet?.(k); if (k === null) return { ...s }; const ks = Array.isArray(k) ? k : [k]; const o: Record<string, unknown> = {}; for (const x of ks) if (x in s) o[x] = s[x]; return o; },
+    set: async (i: Record<string, unknown>) => { Object.assign(s, JSON.parse(JSON.stringify(i))); if (s === local) hooks.onLocalSet?.(i); },
     remove: async (k: string | string[]) => { for (const x of Array.isArray(k) ? k : [k]) delete s[x]; },
   });
   (globalThis as unknown as { chrome: unknown }).chrome = { storage: { local: area(local), session: area(session) } };
@@ -42,7 +43,7 @@ function setup() {
     }
     return json(200, {});
   };
-  return { local, session, server };
+  return { local, session, server, hooks };
 }
 
 const base = (id: string, pw: string): VaultItem => ({ id, type: "login", title: "GitHub", domains: ["github.com"], username: "a", password: pw,
@@ -60,7 +61,7 @@ const pull = (env: ReturnType<typeof setup>, since: number) => ({ latest_sync_se
 const serverItem = (key: Uint8Array, env: ReturnType<typeof setup>, id: string) => dec(key, env.server.rows.get(id)!.enc) as { item: VaultItem };
 
 describe("sync orderings", () => {
-  it("S1: queued edit + pull (unlock with sync, no flush) then an online save of the same item: the phone's rename survives", async () => {
+  it("S1: queued edit + pull (unlock with sync, no flush) then a save of the same item (it joins the queue and flushes): the phone's rename survives", async () => {
     const env = setup(); const key = randomBytes(32); const id = "11111111-1111-4111-8111-111111111111";
     env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
     const store = await unlocked(key, env);
@@ -160,6 +161,334 @@ describe("sync orderings", () => {
     await store.sync();
     const s = serverItem(key, env, id); const it = s.item;
     expect(it.notes).toBe("second");
+  });
+
+  it("S8: an edit queued while an earlier one is being merged with another device's change keeps that change", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "88888888-8888-4888-8888-888888888888";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(id)!, notes: "first" });
+    env.server.offline = false;
+    // The phone renames the item; this device has not pulled it yet.
+    env.server.seq++; env.server.rows.set(id, { enc: enc(key, { ...base(id, "p1"), title: "Renamed on phone", updated_at: "2026-12-31T00:00:00Z" }, 2, "t2"), seq: env.server.seq });
+    // The first PUT 409s; while the merged edit is pushed, the user edits the item again.
+    let puts = 0; let p: Promise<unknown> | null = null;
+    env.server.beforePut = (pid) => {
+      if (pid !== id || ++puts !== 2) return;
+      env.server.putFails = true;
+      p = store.saveItem({ ...store.getItemById(id)!, notes: "second" });
+      env.server.putFails = false;
+    };
+    await store.sync(); await p;
+    env.server.beforePut = null;
+    await store.sync();
+    const it = serverItem(key, env, id).item;
+    expect(it.title).toBe("Renamed on phone");
+    expect(it.notes).toBe("second");
+    expect(await store.getPendingCount()).toBe(0);
+  });
+
+  it("S9: an edit of the merged item, made once it is shown and while the rest of the queue flushes, is kept (a revert of the phone's rename)", async () => {
+    const env = setup(); const key = randomBytes(32);
+    const a = "a1111111-1111-4111-8111-111111111111", b = "b2222222-2222-4222-8222-222222222222";
+    env.server.seq = 2;
+    env.server.rows.set(a, { enc: enc(key, base(a, "p1"), 1, "t"), seq: 1 });
+    env.server.rows.set(b, { enc: enc(key, base(b, "p1"), 1, "t"), seq: 2 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(a)!, notes: "first" });
+    await store.saveItem({ ...store.getItemById(b)!, notes: "b" });
+    env.server.offline = false;
+    env.server.seq++; env.server.rows.set(a, { enc: enc(key, { ...base(a, "p1"), title: "Renamed on phone", updated_at: "2026-02-01T00:00:00Z" }, 2, "t2"), seq: env.server.seq });
+    await store.applyPull(pull(env, 2));
+    let p: Promise<unknown> | null = null; let shownTitle = "";
+    env.server.beforePut = (pid) => {
+      if (pid !== b || p) return;
+      // A's merge has landed and is shown; the user undoes the phone's rename.
+      const shown = store.getItemById(a)!;
+      shownTitle = shown.title;
+      p = store.saveItem({ ...shown, title: "GitHub" });
+    };
+    await store.sync(); await p;
+    env.server.beforePut = null;
+    await store.sync();
+    expect(shownTitle).toBe("Renamed on phone");
+    const it = serverItem(key, env, a).item;
+    expect(it.notes).toBe("first");
+    expect(it.title).toBe("GitHub");
+    expect(await store.getPendingCount()).toBe(0);
+  });
+
+  it("S10: while a merged edit is being stored, the item still shows the queued edit, not the merge", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "a0000000-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(id)!, notes: "first" });
+    env.server.offline = false;
+    env.server.seq++; env.server.rows.set(id, { enc: enc(key, { ...base(id, "p1"), title: "Renamed on phone", updated_at: "2026-02-01T00:00:00Z" }, 2, "t2"), seq: env.server.seq });
+    const seen: string[] = [];
+    env.hooks.onLocalSet = (batch) => {
+      const queued = Array.isArray(env.local["vw_pending_ops_v1"]) && (env.local["vw_pending_ops_v1"] as unknown[]).length > 0;
+      if (queued && `vw_item:${id}` in batch) seen.push(`${store.getItemById(id)!.title}/${store.getItemById(id)!.notes}`);
+    };
+    await store.sync();
+    env.hooks.onLocalSet = null;
+    // The merged write (revision 3) is stored while the queue entry still exists: the user must not see it yet.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((s) => s === "GitHub/first")).toBe(true);
+    expect(store.getItemById(id)!.title).toBe("Renamed on phone");
+    expect(store.getItemById(id)!.notes).toBe("first");
+    expect(await store.getPendingCount()).toBe(0);
+  });
+
+  it("S11: two saves of one item overlap; the older fails late (503) after the newer failed offline: the newer edit is kept", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "c1111111-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    const orig = globalThis.fetch as unknown as (u: string, i: unknown) => Promise<unknown>;
+    let n = 0; let newer: Promise<unknown> | null = null;
+    let secondPut = () => {}; const secondPutDone = new Promise<void>((r) => { secondPut = r; });
+    (globalThis as unknown as { fetch: unknown }).fetch = async (url: string, init: { method?: string; body: string }) => {
+      if (init?.method === "PUT") {
+        n++;
+        if (n === 1) {
+          // The first save is in flight when the user saves again. The first answers 503 only
+          // after the second has failed offline (or, when saves of one item wait for each
+          // other, after a moment).
+          newer = store.saveItem({ ...store.getItemById(id)!, notes: "second (newest)" });
+          await Promise.race([secondPutDone, new Promise((r) => setTimeout(r, 50))]);
+          return { ok: false, status: 503, text: async () => "{}" };
+        }
+        if (n === 2) { secondPut(); throw new TypeError("Failed to fetch"); }
+      }
+      return orig(url, init);
+    };
+    await store.saveItem({ ...store.getItemById(id)!, notes: "first (older)" });
+    await newer;
+    (globalThis as unknown as { fetch: unknown }).fetch = orig;
+    expect(store.getItemById(id)!.notes).toBe("second (newest)");
+    await store.sync();
+    expect(serverItem(key, env, id).item.notes).toBe("second (newest)");
+    expect(await store.getPendingCount()).toBe(0);
+  });
+
+  it("S12: move to Trash (slow, then 503) and delete forever meanwhile: the item stays deleted", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "c4444444-4444-4444-8444-444444444444";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    const orig = globalThis.fetch as unknown as (u: string, i: unknown) => Promise<unknown>;
+    let n = 0; let del: Promise<unknown> | null = null;
+    let secondPut = () => {}; const secondPutDone = new Promise<void>((r) => { secondPut = r; });
+    (globalThis as unknown as { fetch: unknown }).fetch = async (url: string, init: { method?: string; body: string }) => {
+      if (init?.method === "PUT") {
+        n++;
+        if (n === 1) {
+          del = store.deleteItem(id);
+          await Promise.race([secondPutDone, new Promise((r) => setTimeout(r, 50))]);
+          return { ok: false, status: 503, text: async () => "{}" };
+        }
+        if (n === 2) { secondPut(); throw new TypeError("Failed to fetch"); }
+      }
+      return orig(url, init);
+    };
+    await store.trashItem(id);
+    await del;
+    (globalThis as unknown as { fetch: unknown }).fetch = orig;
+    expect(store.getItems().map((i) => i.id)).not.toContain(id);
+    await store.sync();
+    expect(env.server.rows.get(id)!.enc.deleted).toBe(true);
+    expect(store.getItems().map((i) => i.id)).not.toContain(id);
+  });
+
+  it("S13: a save that found the item queued, stored only after that edit landed merged, keeps the phone's rename", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "a0000000-2222-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(id)!, notes: "first" });
+    env.server.offline = false;
+    env.server.seq++; env.server.rows.set(id, { enc: enc(key, { ...base(id, "p1"), title: "Renamed on phone", updated_at: "2026-02-01T00:00:00Z" }, 2, "t2"), seq: env.server.seq });
+    let p: Promise<unknown> | null = null; let shown = ""; let fired = false;
+    env.hooks.onLocalGet = (k) => {
+      if (fired || k !== "vw_pending_ops_v1" || env.server.rows.get(id)!.enc.revision !== 3) return;
+      fired = true;
+      const it = store.getItemById(id)!;
+      shown = `${it.title}/${it.notes}`;
+      p = store.saveItem({ ...it, notes: "second" });
+    };
+    await store.sync(); await p;
+    env.hooks.onLocalGet = null;
+    await store.sync();
+    expect(shown).toBe("GitHub/first");
+    const it = serverItem(key, env, id).item;
+    expect(it.notes).toBe("second");
+    expect(it.title).toBe("Renamed on phone");
+    expect(await store.getPendingCount()).toBe(0);
+  });
+
+  it("S14: a direct save that fails (503) after a pull brought the phone's rename keeps the rename", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "a9000000-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    const orig = globalThis.fetch as unknown as (u: string, i: unknown) => Promise<unknown>;
+    let n = 0;
+    (globalThis as unknown as { fetch: unknown }).fetch = async (url: string, init: { method?: string; body: string }) => {
+      if (init?.method === "PUT" && ++n === 1) {
+        // While the save is in flight, the phone renames the item and a background sync pulls it.
+        env.server.seq++; env.server.rows.set(id, { enc: enc(key, { ...base(id, "p1"), title: "Renamed on phone", updated_at: "2026-02-01T00:00:00Z" }, 2, "t2"), seq: env.server.seq });
+        await store.sync();
+        return { ok: false, status: 503, text: async () => "{}" };
+      }
+      return orig(url, init);
+    };
+    expect(await store.saveItem({ ...store.getItemById(id)!, notes: "mine" })).toEqual({ queued: true });
+    (globalThis as unknown as { fetch: unknown }).fetch = orig;
+    await store.sync();
+    const it = serverItem(key, env, id).item;
+    expect(it.notes).toBe("mine");
+    expect(it.title).toBe("Renamed on phone");
+  });
+
+  it("S15: a delete that found an edit queued, stored after that edit landed as queued, leaves no conflict copy", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "a9000000-2222-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(id)!, notes: "first" });
+    env.server.offline = false;
+    let p: Promise<unknown> | null = null; let fired = false;
+    env.hooks.onLocalGet = (k) => {
+      if (fired || k !== "vw_pending_ops_v1" || env.server.rows.get(id)!.enc.revision !== 2) return;
+      fired = true;
+      p = store.deleteItem(id);
+    };
+    await store.sync(); await p;
+    env.hooks.onLocalGet = null;
+    await store.sync();
+    expect(env.server.rows.get(id)!.enc.deleted).toBe(true);
+    expect(store.getItems().map((i) => i.title)).toEqual([]);
+    expect(await store.getPendingCount()).toBe(0);
+  });
+
+  it("S16: moving an item to Trash while a save of it is in flight keeps that save's edit", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "a1600000-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    let trash: Promise<unknown> | null = null;
+    env.server.beforePut = (pid) => {
+      if (pid === id && !trash) trash = store.trashItem(id);
+    };
+    await store.saveItem({ ...store.getItemById(id)!, notes: "edited" });
+    await trash;
+    env.server.beforePut = null;
+    const it = serverItem(key, env, id).item;
+    expect(it.notes).toBe("edited");
+    expect(it.trashed_at).toBeTruthy();
+  });
+
+  it("S17: a favorite toggle (a one-field change) while a password save is in flight keeps the new password", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "b1000000-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    let fav: Promise<unknown> | null = null;
+    env.server.beforePut = (pid) => {
+      // What UPDATE_ITEM_META does.
+      if (pid === id && !fav) fav = store.updateItem(id, (existing) => ({ ...existing, favorite: true }));
+    };
+    await store.saveItem({ ...store.getItemById(id)!, password: "p2-new" });
+    await fav;
+    env.server.beforePut = null;
+    const it = serverItem(key, env, id).item;
+    expect(it.favorite).toBe(true);
+    expect(it.password).toBe("p2-new");
+  });
+
+  it("S18: a lock while a landed queued edit is being settled leaves no item contents in memory", async () => {
+    const env = setup(); const key = randomBytes(32);
+    const id = "b1000000-1111-4111-8111-111111111111", id2 = "b1000000-2222-4111-8111-111111111111";
+    env.server.seq = 2;
+    env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    env.server.rows.set(id2, { enc: enc(key, base(id2, "p2"), 1, "t"), seq: 2 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(id)!, password: "SECRET-AFTER-LOCK" });
+    await store.saveItem({ ...store.getItemById(id2)!, notes: "x" });
+    env.server.offline = false;
+    let locked: Promise<unknown> | null = null;
+    env.hooks.onLocalSet = (batch) => {
+      // The settle step of the first landed edit writes the queue (the second entry remains).
+      if (!locked && "vw_pending_ops_v1" in batch && (batch["vw_pending_ops_v1"] as unknown[]).length === 1) locked = store.lock(false);
+    };
+    await store.sync().catch(() => 0);
+    await locked;
+    env.hooks.onLocalSet = null;
+    expect(store.isUnlocked()).toBe(false);
+    const ll = (store as unknown as { lastLanded: Map<string, unknown> }).lastLanded;
+    expect(JSON.stringify([...ll.values()])).not.toContain("SECRET-AFTER-LOCK");
+  });
+
+  it("S19: Empty Trash started while a Restore of the item is in flight keeps the restored item", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "b2000000-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, { ...base(id, "p1"), trashed_at: "2026-01-02T00:00:00Z" }, 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    let empty: Promise<unknown> | null = null;
+    env.server.beforePut = (pid) => { if (pid === id && !empty) empty = store.emptyTrash(); };
+    await store.restoreItem(id);
+    await empty;
+    env.server.beforePut = null;
+    // The user restored the item; it should not be gone for good.
+    expect(env.server.rows.get(id)!.enc.deleted).toBe(false);
+  });
+
+  it("S20: an Ente Auth import adds TOTP to the matching login and creates the rest, and returns only counts", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "c2000000-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    const res = await store.importEnte(
+      "otpauth://totp/GitHub:a?secret=JBSWY3DPEHPK3PXP&issuer=GitHub\notpauth://totp/Other:z?secret=JBSWY3DPEHPK3PXP&issuer=Other\n",
+    );
+    expect(Object.keys(res).sort()).toEqual(["created", "merged", "warnings"]);
+    expect(JSON.stringify(res)).not.toContain("p1");
+    expect(res).toMatchObject({ merged: 1, created: 1 });
+    expect(serverItem(key, env, id).item.totp).toBeTruthy();
+    expect(env.server.rows.size).toBe(2);
+    expect(store.getItems().filter((i) => i.totp).length).toBe(2);
+  });
+
+  it("S21: a lock while an attachment's item save is in flight keeps the uploaded file the saved item lists", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "a1a1a1a1-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    const inner = (globalThis as unknown as { fetch: (u: string, i: { method?: string; body: string }) => Promise<unknown> }).fetch;
+    const attDeletes: string[] = [];
+    (globalThis as unknown as { fetch: unknown }).fetch = async (url: string, init: { method?: string; body: string }) => {
+      const u = new URL(url);
+      if (u.pathname.startsWith("/api/attachments/") && init?.method === "DELETE") attDeletes.push(u.pathname);
+      return inner(url, init);
+    };
+    env.server.beforePut = (pid) => { if (pid === id) void store.lock(false); };
+    let err: unknown = null;
+    let meta: { id: string } | null = null;
+    try { meta = await store.uploadAttachment(id, "a.txt", "text/plain", new Uint8Array([1, 2, 3])); } catch (e) { err = e; }
+    const s = serverItem(key, env, id);
+    void err; void meta;
+    expect((s.item.attachments ?? []).length).toBe(1);
+    expect(attDeletes).toEqual([]);
+  });
+
+  it("S22: importing the same Bitwarden export twice adds the items again and leaves the first import's edited items alone", async () => {
+    const env = setup(); const key = randomBytes(32);
+    const store = await unlocked(key, env);
+    const json = JSON.stringify({ items: [{ id: "0b6e2f4c-1111-4111-8111-111111111111", type: 1, name: "GitHub", login: { username: "a", password: "from-bitwarden", uris: [{ uri: "https://github.com" }] } }] });
+    await store.saveItems(importBitwardenJson(json).items);
+    const first = store.getItems()[0]!;
+    expect(first.id).not.toBe("0b6e2f4c-1111-4111-8111-111111111111");
+    await store.saveItem({ ...first, password: "changed-in-flarepass" });
+    await store.saveItems(importBitwardenJson(json).items);
+    expect(store.getItems().length).toBe(2);
+    expect(store.getItemById(first.id)!.password).toBe("changed-in-flarepass");
   });
 
   it("S7: legacy queued delete (no baseRevision) of an item nobody else touched", async () => {

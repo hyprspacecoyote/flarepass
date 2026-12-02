@@ -305,6 +305,11 @@ impl VaultSession {
         item
     }
 
+    /// Whether `plan_flush` pushes an edit queued at `base_revision` as it is.
+    pub fn flush_is_direct(&self, item_id: &str, base_revision: Option<u64>) -> bool {
+        SyncEngine::unchanged_since(&self.server, item_id, base_revision)
+    }
+
     /// What to push for a queued edit made when the server was at `base_revision`
     /// (`SyncEngine::plan_flush`, the same plan desktop uses): the edit itself if the server has
     /// not moved, otherwise the shared conflict policy against the current server state.

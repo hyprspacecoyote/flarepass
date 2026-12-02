@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import FlarepassShared
 
-// The Swift package links flarepass-core through UniFFI. Behaviour is pinned by the Rust
-// corpus replay and the 3-way differential oracle; these tests prove the Swift wiring.
+// The Swift package links flarepass-core through UniFFI. Behaviour is pinned by the Rust tests
+// and the 3-way differential oracle; these tests prove the Swift wiring.
 
 private let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 

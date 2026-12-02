@@ -322,8 +322,14 @@ async function runGenerate() {
         wordCount: Number($<HTMLInputElement>("gen-words").value), separator: $<HTMLInputElement>("gen-sep").value,
         capitalize: $<HTMLInputElement>("gen-cap").checked, includeNumber: $<HTMLInputElement>("gen-num").checked,
       };
-  const res = await sendBg<{ ok: boolean; value: string; entropyBits: number; history: GeneratorHistoryEntry[] }>({ type: "GENERATE_SECRET", mode: genMode, options });
-  if (!res.ok) return;
+  const res = await sendBg<{ ok: boolean; value: string; entropyBits: number; history: GeneratorHistoryEntry[]; error?: string }>({ type: "GENERATE_SECRET", mode: genMode, options });
+  if (!res.ok) {
+    // Don't leave a password on screen that the current settings didn't make.
+    lastGenerated = "";
+    $("gen-output").textContent = "";
+    $("gen-entropy").textContent = res.error || "Couldn't generate";
+    return;
+  }
   lastGenerated = res.value;
   $("gen-output").textContent = res.value;
   $("gen-entropy").textContent = `${res.entropyBits} bits`;

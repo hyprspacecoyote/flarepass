@@ -29,7 +29,7 @@ use flarepass_core::{
     expired_trash_item_ids, generate_passphrase, generate_password,
     hibp_sha1_prefix_and_suffix, normalize_server_origin, parse_hibp_range_response,
     sync::{
-        AuthSessionResponse, InitVaultRequest, LocalVaultState, LoginRequest, PutItemRequest,
+        AuthSessionResponse, InitVaultRequest, Landed, LocalVaultState, LoginRequest, PutItemRequest,
         PutItemResponse, SyncEngine, SyncPullResponse, VaultMetaPublic,
     },
     totp::generate_totp_at,
@@ -68,6 +68,11 @@ struct UnlockedSession {
     /// Items permanently deleted while offline; kept separate from `vault_state.tombstoned`
     /// so `flush_pending_ops` never mistakes a local offline delete for a server-confirmed tombstone.
     pending_deletes: HashSet<String>,
+    /// Items saved offline and still queued, shown over the server copy in `vault_state` (which
+    /// stays what the server holds, so `plan_flush` compares against the real server state).
+    staged: HashMap<String, VaultItem>,
+    /// What landed for each item's last settled queued op, by `op_id` (see `queue_mutation_on`).
+    last_landed: HashMap<String, (String, Landed)>,
     search_index: VaultSearchIndex,
     tag_counts: Vec<TagCount>,
     health_score_cache: HashMap<(String, String), u8>,
@@ -79,7 +84,7 @@ impl UnlockedSession {
         token: String,
         server_url: String,
         vault_state: LocalVaultState,
-        pending_deletes: HashSet<String>,
+        (pending_deletes, staged): (HashSet<String>, HashMap<String, VaultItem>),
     ) -> Self {
         let mut s = Self {
             keys,
@@ -88,6 +93,8 @@ impl UnlockedSession {
             last_activity: Instant::now(),
             vault_state,
             pending_deletes,
+            staged,
+            last_landed: HashMap::new(),
             search_index: VaultSearchIndex::build(std::iter::empty()),
             tag_counts: Vec::new(),
             health_score_cache: HashMap::new(),
@@ -97,14 +104,8 @@ impl UnlockedSession {
     }
 
     fn rebuild_indexes(&mut self) {
-        let visible = self
-            .vault_state
-            .items
-            .iter()
-            .filter(|(id, _)| !self.pending_deletes.contains(*id))
-            .map(|(_, it)| it);
-        self.search_index = VaultSearchIndex::build(visible);
         let all = self.all_items();
+        self.search_index = VaultSearchIndex::build(all.iter());
         self.tag_counts = compute_tag_counts(&all);
     }
 
@@ -112,13 +113,28 @@ impl UnlockedSession {
         if self.pending_deletes.contains(id) {
             return None;
         }
-        self.vault_state.items.get(id)
+        self.staged.get(id).or_else(|| self.vault_state.items.get(id))
+    }
+
+    /// After the queued op for `id` landed: show the op still queued for it, or the server copy.
+    fn restage(&mut self, id: &str, next: Option<QueuedOp>) {
+        self.pending_deletes.remove(id);
+        self.staged.remove(id);
+        match next {
+            Some(QueuedOp::Upsert { item, .. }) => {
+                self.staged.insert(id.to_string(), item);
+            }
+            Some(QueuedOp::Delete { .. }) => {
+                self.pending_deletes.insert(id.to_string());
+            }
+            None => {}
+        }
     }
 
     fn all_items(&self) -> Vec<VaultItem> {
-        self.vault_state
-            .items
-            .iter()
+        let server = self.vault_state.items.iter().filter(|(id, _)| !self.staged.contains_key(*id));
+        server
+            .chain(self.staged.iter())
             .filter(|(id, _)| !self.pending_deletes.contains(*id))
             .map(|(_, it)| it.clone())
             .collect()
@@ -135,6 +151,9 @@ struct SharedRuntime {
     ephemeral_pin: Mutex<Option<(PinWrappedKey, u32)>>,
     gen_history: Mutex<Vec<GeneratorHistoryEntry>>,
     pin_unlock_lock: Mutex<()>,
+    flush_lock: tauri::async_runtime::Mutex<()>,
+    /// One write per item at a time (see `save_or_queue`).
+    item_writes: Mutex<HashMap<String, Arc<tauri::async_runtime::Mutex<()>>>>,
 }
 
 impl SharedRuntime {
@@ -467,7 +486,7 @@ async fn install_session_and_sync(
                 return Err("Saved unlock session belongs to a different server; unlock with master password".into());
             }
         }
-        (load_state(&conn, &keys)?, pending_ops::hydrate_pending_deletes(&conn, &keys))
+        (load_state(&conn, &keys)?, pending_ops::hydrate_overlay(&conn, &keys))
     };
     *state.0.unlocked.lock().map_err(|_| "Key lock poisoned")? =
         Some(UnlockedSession::new(keys, token, base, local_state, pending_deletes));
@@ -482,21 +501,52 @@ async fn install_session_and_sync(
     }
 }
 
-/// Pushes an item mutation to the Worker. Returns `Ok(true)` if pushed online, or `Ok(false)` if
-/// queued offline in `pending_ops` due to a transient/network error.
-/// Queues an encrypted offline mutation, recording the server revision and copy it was made
-/// against (a later edit to an already-queued item keeps the first ones) for `plan_flush`.
-fn queue_mutation(rt: &SharedRuntime, id: &str, item: Option<VaultItem>, req: &PutItemRequest) -> Result<bool, String> {
+/// Queues an offline mutation against the current server revision and copy (tests).
+#[cfg(test)]
+fn queue_mutation(rt: &SharedRuntime, id: &str, item: Option<VaultItem>, req: &PutItemRequest) -> Result<(), String> {
+    queue_mutation_on(rt, id, item, req, None, None)
+}
+
+/// A queued op that a later save or delete found when it started, and joins.
+struct Joined {
+    op_id: String,
+    op: QueuedOp,
+}
+
+/// Queues an offline save or delete.
+/// - `base`: the server revision and copy it was made against, read before anything was sent
+///   (default: the current ones).
+/// - An op already queued for the item: the new one takes over its base (`pending_ops::enqueue`).
+/// - `joined`, now gone from the queue: it landed after this write started. The write continues
+///   from what landed exactly as if it had been queued first (`SyncEngine::rebase_queued`).
+fn queue_mutation_on(
+    rt: &SharedRuntime,
+    id: &str,
+    item: Option<VaultItem>,
+    req: &PutItemRequest,
+    base: Option<(u64, Option<VaultItem>)>,
+    joined: Option<Joined>,
+) -> Result<(), String> {
     let id = id.to_string();
     rt.with_session(|conn, _, sess| {
+        let (mut base_revision, mut base) = base.clone().unwrap_or_else(|| (req.expected_revision, sess.vault_state.items.get(&id).cloned()));
+        if let Some(j) = joined.as_ref().filter(|_| !pending_ops::has(conn, &id)) {
+            let (rev, b, predecessor) = match &j.op {
+                QueuedOp::Upsert { base_revision, base, item } => (*base_revision, base.clone(), Some(item.clone())),
+                QueuedOp::Delete { base_revision, .. } => (*base_revision, None, None),
+            };
+            let landed = match sess.last_landed.get(&id) {
+                Some((op_id, landed)) if *op_id == j.op_id => landed.clone(),
+                _ => Landed::Resolved { predecessor },
+            };
+            let (r, b) = SyncEngine::rebase_queued(landed, Some(rev), b);
+            base_revision = r.unwrap_or(rev);
+            base = b;
+        }
         let queued = match item.clone() {
-            Some(it) => QueuedOp::Upsert {
-                base_revision: req.expected_revision,
-                base: sess.vault_state.items.get(&id).cloned(),
-                item: it,
-            },
+            Some(it) => QueuedOp::Upsert { base_revision, base, item: it },
             None => QueuedOp::Delete {
-                base_revision: req.expected_revision,
+                base_revision,
                 item_id: id.clone(),
                 deleted_at: req.updated_at.clone(),
             },
@@ -505,31 +555,137 @@ fn queue_mutation(rt: &SharedRuntime, id: &str, item: Option<VaultItem>, req: &P
         match item {
             Some(it) => {
                 sess.pending_deletes.remove(&id);
-                sess.vault_state.items.insert(id.clone(), it);
+                sess.staged.insert(id.clone(), it);
             }
             None => {
                 // Hide in UI via `pending_deletes` without polluting server-confirmed `tombstoned`.
+                sess.staged.remove(&id);
                 sess.pending_deletes.insert(id.clone());
             }
         }
         sess.rebuild_indexes();
-        Ok(false)
+        Ok(())
     })
 }
 
-/// Saves or deletes now, unless an edit to the item is still queued: then the new edit joins the
-/// queue (keeping the first edit's base) and the queue is flushed, so it goes through
-/// `plan_flush` and never overwrites a change from another device that was pulled meanwhile.
-async fn save_or_queue(rt: &SharedRuntime, id: String, req: PutItemRequest, item: Option<VaultItem>) -> Result<(), String> {
-    let queued = rt.with_session(|conn, _, _| Ok(pending_ops::has(conn, &id)))?;
-    if queued {
-        queue_mutation(rt, &id, item, &req)?;
-        flush_pending_ops(rt).await.map(|_| ())
-    } else {
-        push_item_mutation(rt, id, req, item).await.map(|_| ())
-    }
+/// Saves `item` (or deletes `id` when `None`) through `write_item`.
+async fn save_or_queue(rt: &SharedRuntime, id: String, item: Option<VaultItem>) -> Result<(), String> {
+    write_item(rt, id, match item {
+        Some(item) => ItemWrite::Save(item),
+        None => ItemWrite::Delete,
+    })
+    .await
 }
 
+const ITEM_NOT_FOUND: &str = "Item not found";
+
+/// One write to an item.
+enum ItemWrite {
+    Save(VaultItem),
+    /// A change to the item as it is once its earlier writes are done (trash, restore), so it
+    /// never carries a stale copy of the rest over a save that was in flight. An edit that changes
+    /// nothing writes nothing.
+    Edit(Box<dyn FnOnce(VaultItem) -> VaultItem + Send>),
+    Delete,
+    /// Delete only if this still holds for the item as it is in its own write turn (Empty Trash,
+    /// the purge: a restore that landed after the item was picked keeps it).
+    DeleteIf(Box<dyn FnOnce(&VaultItem) -> bool + Send>),
+}
+
+/// Saves or deletes now, unless an edit to the item is still queued: then the new edit joins the
+/// queue and the queue is flushed, so it goes through `plan_flush` and never overwrites a change
+/// from another device that was pulled meanwhile. The request is built once this item's previous
+/// write is done, so it carries the item's current revision and password history.
+async fn write_item(rt: &SharedRuntime, id: String, write: ItemWrite) -> Result<(), String> {
+    // One write per item at a time: a save starts only after the previous one for the item has
+    // landed or been queued, so an older save that fails late (and is queued) can never replace
+    // a newer edit or delete queued meanwhile.
+    let lock = rt
+        .item_writes
+        .lock()
+        .map_err(|_| "item lock poisoned")?
+        .entry(id.clone())
+        .or_default()
+        .clone();
+    let _writing = lock.lock().await;
+    let result = async {
+        let planned = rt.with_session(|_, _, sess| {
+            let expected = sess.vault_state.revisions.get(&id).copied().unwrap_or(0);
+            // What this write is made against, read before anything is sent: a pull while it is in
+            // flight must not become its base if it fails and is queued.
+            let base = (expected, sess.vault_state.items.get(&id).cloned());
+            let now = Utc::now().to_rfc3339();
+            let item = match write {
+                ItemWrite::Save(item) => Some(item),
+                ItemWrite::Edit(edit) => {
+                    let current = sess.visible_item(&id).cloned().ok_or_else(|| ITEM_NOT_FOUND.to_string())?;
+                    let next = edit(current.clone());
+                    if next == current {
+                        return Ok(None); // nothing to change
+                    }
+                    Some(next)
+                }
+                ItemWrite::Delete => None,
+                ItemWrite::DeleteIf(still) => {
+                    if !sess.visible_item(&id).is_some_and(still) {
+                        return Ok(None);
+                    }
+                    None
+                }
+            };
+            match item {
+                Some(mut item) => {
+                    if let Some(existing) = sess.visible_item(&item.id) {
+                        let new_pw = item.password.clone();
+                        item.password_history = existing.password_history.clone();
+                        item.password = existing.password.clone();
+                        item.set_password(new_pw, &now);
+                    }
+                    item.updated_at = now.clone();
+                    let req = SyncEngine::prepare_put(&sess.keys, &item, expected, &now).map_err(|e| e.to_string())?;
+                    Ok(Some((req, Some(item), base)))
+                }
+                None => Ok(Some((SyncEngine::prepare_delete(&sess.keys, &id, expected, &now).map_err(|e| e.to_string())?, None, base))),
+            }
+        })?;
+        match planned {
+            Some((req, item, base)) => save_or_queue_now(rt, id.clone(), req, item, base).await,
+            None => Ok(()),
+        }
+    }
+    .await;
+    if let Ok(mut map) = rt.item_writes.lock() {
+        // Drop the entry once nobody else holds or waits on it.
+        if map.get(&id).is_some_and(|l| Arc::strong_count(l) <= 2) {
+            map.remove(&id);
+        }
+    }
+    result
+}
+
+async fn save_or_queue_now(
+    rt: &SharedRuntime,
+    id: String,
+    req: PutItemRequest,
+    item: Option<VaultItem>,
+    base: (u64, Option<VaultItem>),
+) -> Result<(), String> {
+    let joined = rt.with_session(|conn, _, sess| {
+        Ok(pending_ops::queued_row(conn, &sess.keys, &id).map(|(op_id, op)| Joined { op_id, op }))
+    })?;
+    if joined.is_some() {
+        queue_mutation_on(rt, &id, item, &req, Some(base), joined)?;
+        return flush_pending_ops(rt).await.map(|_| ());
+    }
+    if !push_item_mutation(rt, id.clone(), req.clone(), item.clone()).await? {
+        // Offline or a transient failure: queue it against what it was made on.
+        queue_mutation_on(rt, &id, item, &req, Some(base), None)?;
+    }
+    Ok(())
+}
+
+/// Pushes an item mutation to the Worker. `Ok(true)` once the server accepted it, `Ok(false)` when
+/// offline or on a transient failure (nothing is queued here).
 async fn push_item_mutation(
     rt: &SharedRuntime,
     id: String,
@@ -581,7 +737,10 @@ async fn push_item_mutation(
             if let Ok(mut guard) = rt.unlocked.lock() {
                 if let Some(sess) = guard.as_mut() {
                     sess.vault_state.revisions.insert(id.clone(), put_res.item_revision);
-                    sess.pending_deletes.remove(&id);
+                    // A flush's push: `restage` updates what is shown once the queued op is settled.
+                    if !pending_ops::has(&conn, &id) {
+                        sess.pending_deletes.remove(&id);
+                    }
                     match item {
                         Some(it) => { sess.vault_state.items.insert(id, it); }
                         None => {
@@ -597,7 +756,10 @@ async fn push_item_mutation(
             }
             Ok(true)
         }
-        Err((true, _offline_err)) => queue_mutation(rt, &id, item, &req),
+        // Offline or a transient failure: `Ok(false)`, nothing queued here. A direct save is
+        // queued by `save_or_queue_now`; a flush keeps its queue row (removed only once everything
+        // planned for it landed), so it never replaces an edit or delete queued meanwhile.
+        Err((true, _offline_err)) => Ok(false),
         Err((false, err)) => Err(err),
     }
 }
@@ -771,7 +933,7 @@ async fn init_vault(
     };
 
     *state.0.unlocked.lock().map_err(|_| "Key lock poisoned")? =
-        Some(UnlockedSession::new(keys, init_res.token, base, local_state, HashSet::new()));
+        Some(UnlockedSession::new(keys, init_res.token, base, local_state, (HashSet::new(), HashMap::new())));
     Ok(0)
 }
 
@@ -877,7 +1039,7 @@ async fn unlock(
         set_cfg(&conn, "server_url", &base)?;
         set_cfg(&conn, "kdf_json", &serde_json::to_string(&login_res.metadata.kdf).map_err(|e| e.to_string())?)?;
         let mut local_state = load_state(&conn, &keys)?;
-        let pending_deletes = pending_ops::hydrate_pending_deletes(&conn, &keys);
+        let pending_deletes = pending_ops::hydrate_overlay(&conn, &keys);
         let pulled = match login_res.sync.as_ref() {
             Some(pull) => Some(persist_pull(&conn, &keys, &mut local_state, pull)?),
             None => None,
@@ -1037,6 +1199,8 @@ async fn lock_vault(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 async fn flush_pending_ops(rt: &SharedRuntime) -> Result<usize, String> {
+    // One flush at a time: two would plan the same queued op against the same revision.
+    let _flushing = rt.flush_lock.lock().await;
     let rows = rt.with_session(|conn, _, _| pending_ops::load_rows(conn))?;
     if rows.is_empty() {
         return Ok(0);
@@ -1052,11 +1216,12 @@ async fn flush_pending_ops(rt: &SharedRuntime) -> Result<usize, String> {
         };
 
         let planned = rt.with_session(|_, _, sess| {
-            pending_ops::plan_pushes(&sess.keys, &sess.vault_state, &row.item_id, op)
+            pending_ops::plan_pushes(&sess.keys, &sess.vault_state, &row.item_id, op.clone())
         });
-        let Ok(pushes) = planned else { continue };
+        let Ok(plan) = planned else { continue };
+        let landed = pending_ops::landed(&row.item_id, &op, &plan);
         let mut all_pushed_online = true;
-        for (target_id, req, opt_item) in pushes {
+        for (target_id, req, opt_item) in plan.pushes {
             match push_item_mutation(rt, target_id, req, opt_item).await {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
@@ -1068,19 +1233,16 @@ async fn flush_pending_ops(rt: &SharedRuntime) -> Result<usize, String> {
         if all_pushed_online {
             let _ = rt.with_session(|conn, _, sess| {
                 pending_ops::delete_op(conn, &row);
+                sess.last_landed.insert(row.item_id.clone(), (row.op_id.clone(), landed.clone()));
                 // An edit queued while this one was in flight now builds on what just landed.
                 if pending_ops::has(conn, &row.item_id) {
-                    let rev = sess.vault_state.revisions.get(&row.item_id).copied().unwrap_or(0);
-                    pending_ops::rebase(conn, &sess.keys, &row.item_id, rev, sess.vault_state.items.get(&row.item_id).cloned())?;
+                    pending_ops::rebase(conn, &sess.keys, &row.item_id, landed)?;
                 }
+                let next = pending_ops::queued_op(conn, &sess.keys, &row.item_id);
+                sess.restage(&row.item_id, next);
+                sess.rebuild_indexes();
                 Ok(())
             });
-            if let Ok(mut guard) = rt.unlocked.lock() {
-                if let Some(sess) = guard.as_mut() {
-                    sess.pending_deletes.remove(&row.item_id);
-                    sess.rebuild_indexes();
-                }
-            }
             flushed += 1;
         }
     }
@@ -1214,64 +1376,62 @@ fn clear_generator_history(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn save_item(state: State<'_, AppState>, mut item: VaultItem) -> Result<(), String> {
-    let req = state.0.with_session(|_, _, sess| {
-        let expected = sess.vault_state.revisions.get(&item.id).copied().unwrap_or(0);
-        let now = Utc::now().to_rfc3339();
-        if let Some(existing) = sess.vault_state.items.get(&item.id) {
-            let new_pw = item.password.clone();
-            item.password_history = existing.password_history.clone();
-            item.password = existing.password.clone();
-            item.set_password(new_pw, &now);
-        }
-        item.updated_at = now.clone();
-        SyncEngine::prepare_put(&sess.keys, &item, expected, &now).map_err(|e| e.to_string())
-    })?;
-    save_or_queue(&state.0, item.id.clone(), req, Some(item)).await
+async fn save_item(state: State<'_, AppState>, item: VaultItem) -> Result<(), String> {
+    save_or_queue(&state.0, item.id.clone(), Some(item)).await
 }
 
 #[tauri::command]
 async fn trash_item(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let mut item = get_item(state.clone(), id)?;
-    item.trashed_at = Some(Utc::now().to_rfc3339());
-    save_item(state, item).await
+    let at = Utc::now().to_rfc3339();
+    write_item(&state.0, id, ItemWrite::Edit(Box::new(move |mut item| {
+        item.trashed_at = Some(at);
+        item
+    })))
+    .await
 }
 
 #[tauri::command]
 async fn restore_item(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let mut item = get_item(state.clone(), id)?;
-    item.trashed_at = None;
-    save_item(state, item).await
+    write_item(&state.0, id, ItemWrite::Edit(Box::new(|mut item| {
+        item.trashed_at = None;
+        item
+    })))
+    .await
 }
 
 #[tauri::command]
 async fn delete_item_permanently(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let req = state.0.with_session(|_, _, sess| {
-        let expected = sess.vault_state.revisions.get(&id).copied().unwrap_or(0);
-        SyncEngine::prepare_delete(&sess.keys, &id, expected, &Utc::now().to_rfc3339()).map_err(|e| e.to_string())
-    })?;
-    save_or_queue(&state.0, id, req, None).await
+    save_or_queue(&state.0, id, None).await
 }
 
 #[tauri::command]
 async fn empty_trash(state: State<'_, AppState>, expired_only: Option<bool>) -> Result<usize, String> {
-    let ids = state.0.with_session(|_, settings, sess| {
+    let (ids, cutoff) = state.0.with_session(|_, settings, sess| {
         let all = sess.all_items();
         if expired_only.unwrap_or(false) {
             if settings.trash_retention_days == 0 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             }
             let cutoff = (Utc::now() - chrono::Duration::days(settings.trash_retention_days as i64)).to_rfc3339();
-            Ok(expired_trash_item_ids(&all, &cutoff))
+            Ok((expired_trash_item_ids(&all, &cutoff), Some(cutoff)))
         } else {
-            Ok(all.iter().filter(|i| i.is_trashed()).map(|i| i.id.clone()).collect())
+            Ok((all.iter().filter(|i| i.is_trashed()).map(|i| i.id.clone()).collect(), None))
         }
     })?;
-    let count = ids.len();
+    // Each item is deleted only if it is still trashed (and expired) in its own write turn.
+    let deleted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for id in ids {
-        delete_item_permanently(state.clone(), id).await?;
+        let (cutoff, deleted) = (cutoff.clone(), Arc::clone(&deleted));
+        write_item(&state.0, id, ItemWrite::DeleteIf(Box::new(move |item| {
+            let still = item.is_trashed() && cutoff.as_deref().is_none_or(|c| !expired_trash_item_ids(std::slice::from_ref(item), c).is_empty());
+            if still {
+                deleted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            still
+        })))
+        .await?;
     }
-    Ok(count)
+    Ok(deleted.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[tauri::command]
@@ -1331,10 +1491,10 @@ async fn upload_attachment(
         return Err("Attachment exceeds 1 MiB limit".into());
     }
     let (att_id, created_at) = (uuid::Uuid::new_v4().to_string(), Utc::now().to_rfc3339());
-    let (base, token, nonce_b64, ciphertext_b64, mut item) = state.0.with_session(|_, _, sess| {
-        let item = sess.visible_item(&item_id).cloned().ok_or("Item not found")?;
+    let (base, token, nonce_b64, ciphertext_b64) = state.0.with_session(|_, _, sess| {
+        sess.visible_item(&item_id).ok_or("Item not found")?;
         let (n, c) = sess.keys.encrypt_attachment(&att_id, &item_id, &plaintext).map_err(|e| e.to_string())?;
-        Ok((sess.server_url.clone(), sess.token.clone(), n, c, item))
+        Ok((sess.server_url.clone(), sess.token.clone(), n, c))
     })?;
 
     let size_bytes = plaintext.len() as u64;
@@ -1347,8 +1507,27 @@ async fn upload_attachment(
     blocking(move || send_ok(http_client()?.put(format!("{base}/api/attachments/{id_clone}")).bearer_auth(token.as_str()).json(&payload), "Attachment upload")).await?;
 
     let meta = AttachmentMeta { id: att_id, filename, mime_type, size_bytes, created_at };
-    item.attachments.push(meta.clone());
-    save_item(state, item).await?;
+    // Added to the item as it is in its own write turn, not to the copy read before the upload.
+    let added = meta.clone();
+    let saved = write_item(&state.0, item_id.clone(), ItemWrite::Edit(Box::new(move |mut current| {
+        current.attachments.push(added);
+        current
+    })))
+    .await;
+    if let Err(err) = saved {
+        if err != ITEM_NOT_FOUND {
+            // A lock or a network error: the item may have reached the server listing the blob,
+            // so it stays (an unlisted blob is harmless, a listed one that is gone is not).
+            return Err(err);
+        }
+        // The item was deleted meanwhile, so no saved item can list the blob: remove it.
+        let (base, token) = state.0.with_session(|_, _, sess| Ok((sess.server_url.clone(), sess.token.clone()))).unwrap_or_default();
+        let att = meta.id.clone();
+        if !base.is_empty() {
+            let _ = blocking(move || send_ok(http_client()?.delete(format!("{base}/api/attachments/{att}")).bearer_auth(token.as_str()), "Attachment delete")).await;
+        }
+        return Err(err);
+    }
     Ok(meta)
 }
 
@@ -1379,14 +1558,17 @@ async fn download_attachment(state: State<'_, AppState>, item_id: String, att_id
 async fn delete_attachment(state: State<'_, AppState>, item_id: String, att_id: String) -> Result<(), String> {
     validate_uuid(&item_id).map_err(|e| e.to_string())?;
     validate_uuid(&att_id).map_err(|e| e.to_string())?;
-    let (base, token, mut item) = state.0.with_session(|_, _, sess| {
-        let item = sess.visible_item(&item_id).cloned().ok_or("Item not found")?;
-        Ok((sess.server_url.clone(), sess.token.clone(), item))
+    let (base, token) = state.0.with_session(|_, _, sess| {
+        sess.visible_item(&item_id).ok_or("Item not found")?;
+        Ok((sess.server_url.clone(), sess.token.clone()))
     })?;
     let id_clone = att_id.clone();
     blocking(move || send_ok(http_client()?.delete(format!("{base}/api/attachments/{id_clone}")).bearer_auth(token.as_str()), "Attachment delete")).await?;
-    item.attachments.retain(|a| a.id != att_id);
-    save_item(state, item).await
+    write_item(&state.0, item_id, ItemWrite::Edit(Box::new(move |mut current| {
+        current.attachments.retain(|a| a.id != att_id);
+        current
+    })))
+    .await
 }
 
 #[tauri::command]
@@ -1512,14 +1694,8 @@ async fn import_bitwarden(state: State<'_, AppState>, json: String) -> Result<us
     let report = flarepass_core::import_export::bitwarden::import_bitwarden_json(&json, &Utc::now().to_rfc3339())
         .map_err(|e| e.to_string())?;
     let mut imported = 0usize;
-    for mut item in report.items {
-        let needs_new_id = validate_uuid(&item.id).is_err()
-            || state.0.with_session(|_, _, sess| {
-                Ok(sess.vault_state.tombstoned.contains(&item.id) || sess.vault_state.items.contains_key(&item.id))
-            }).unwrap_or(false);
-        if needs_new_id {
-            item.id = uuid::Uuid::new_v4().to_string();
-        }
+    // The core gives every imported item a fresh id, so a second import never overwrites the first.
+    for item in report.items {
         if save_item(state.clone(), item).await.is_ok() {
             imported += 1;
         }
@@ -1531,17 +1707,36 @@ async fn import_bitwarden(state: State<'_, AppState>, json: String) -> Result<us
 async fn import_ente(state: State<'_, AppState>, text: String) -> Result<String, String> {
     let mut existing = state.0.with_session(|_, _, sess| Ok(sess.all_items()))?;
     let before: HashMap<String, VaultItem> = existing.iter().map(|i| (i.id.clone(), i.clone())).collect();
-    let report = flarepass_core::import_export::ente::merge_ente_export(&mut existing, &text, &Utc::now().to_rfc3339());
-    for item in existing {
-        if before.get(&item.id) != Some(&item) {
-            save_item(state.clone(), item).await?;
+    // The core decides which items gain a TOTP and which are new; the counts below are what was written.
+    flarepass_core::import_export::ente::merge_ente_export(&mut existing, &text, &Utc::now().to_rfc3339());
+    let (mut merged, mut created) = (0usize, 0usize);
+    // New items first, then the TOTPs for existing ones.
+    let (new_items, changed): (Vec<_>, Vec<_>) = existing.into_iter().partition(|i| !before.contains_key(&i.id));
+    for item in new_items {
+        save_item(state.clone(), item).await?;
+        created += 1;
+    }
+    for item in changed.into_iter().filter(|i| before.get(&i.id) != Some(i)) {
+        // Applied to the item as it is in its own turn: a TOTP set meanwhile wins, and an item
+        // deleted meanwhile is skipped.
+        let totp = item.totp.clone();
+        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&applied);
+        let res = write_item(&state.0, item.id.clone(), ItemWrite::Edit(Box::new(move |mut current| {
+            if current.totp.is_none() {
+                current.totp = totp;
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            current
+        })))
+        .await;
+        match res {
+            Ok(()) => merged += usize::from(applied.load(std::sync::atomic::Ordering::Relaxed)),
+            Err(e) if e == ITEM_NOT_FOUND => {}
+            Err(e) => return Err(e),
         }
     }
-    Ok(format!(
-        "Merged {}, created {}",
-        report.merged_into_existing,
-        report.created_new + report.ambiguous_created_new
-    ))
+    Ok(format!("Merged {merged}, created {created}"))
 }
 
 fn main() {
@@ -1551,6 +1746,8 @@ fn main() {
         ephemeral_pin: Mutex::new(None),
         gen_history: Mutex::new(Vec::new()),
         pin_unlock_lock: Mutex::new(()),
+        flush_lock: tauri::async_runtime::Mutex::new(()),
+        item_writes: Mutex::new(HashMap::new()),
     });
     let watchdog_rt = Arc::clone(&runtime);
     tauri::Builder::default()
@@ -1610,7 +1807,7 @@ mod tests {
 
         let rt = SharedRuntime {
             conn: Mutex::new(conn),
-            unlocked: Mutex::new(Some(UnlockedSession::new(keys, "tok-abc".into(), "https://vault.example".into(), state, HashSet::new()))),
+            unlocked: Mutex::new(Some(UnlockedSession::new(keys, "tok-abc".into(), "https://vault.example".into(), state, (HashSet::new(), HashMap::new())))),
             ephemeral_pin: Mutex::new(None),
             gen_history: Mutex::new(vec![GeneratorHistoryEntry {
                 value: "CANARY_GEN_PW".into(),
@@ -1618,6 +1815,8 @@ mod tests {
                 created_at: "2026-11-29T00:00:00Z".into(),
             }]),
             pin_unlock_lock: Mutex::new(()),
+            flush_lock: tauri::async_runtime::Mutex::new(()),
+            item_writes: Mutex::new(HashMap::new()),
         };
 
         assert!(rt.lock_now().is_some());
@@ -1627,5 +1826,375 @@ mod tests {
         // 3. UUID validation rejects URL path traversal
         assert!(validate_uuid("../backup").is_err());
         assert!(validate_uuid("11111111-1111-4111-8111-111111111111").is_ok());
+    }
+    #[test]
+    fn a_queued_offline_edit_stays_visible_after_restart_and_a_pull_and_the_next_save_keeps_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE encrypted_items (
+               id TEXT PRIMARY KEY, revision INTEGER NOT NULL, version TEXT NOT NULL,
+               nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, deleted INTEGER NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE pending_ops (
+               item_id TEXT PRIMARY KEY, op_id TEXT NOT NULL,
+               nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, queued_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let keys = UnlockedKeys::from_parts([0x33; 32], [0x44; 32]);
+        let server_copy = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        let id = server_copy.id.clone();
+        upsert_encrypted_item(&conn, &keys.encrypt_item(&server_copy, 1, "2026-12-01T00:00:00Z").unwrap()).unwrap();
+        // Edited offline, then the app quit.
+        let mut offline = server_copy.clone();
+        offline.username = Some("new-user".into());
+        pending_ops::enqueue(&conn, &keys, &id, &QueuedOp::Upsert { base_revision: 1, base: Some(server_copy.clone()), item: offline }).unwrap();
+
+        // Reopened and unlocked while still offline.
+        let state = load_state(&conn, &keys).unwrap();
+        let overlay = pending_ops::hydrate_overlay(&conn, &keys);
+        let rt = SharedRuntime {
+            conn: Mutex::new(conn),
+            unlocked: Mutex::new(Some(UnlockedSession::new(keys, "tok".into(), "https://vault.example".into(), state, overlay))),
+            ephemeral_pin: Mutex::new(None),
+            gen_history: Mutex::new(Vec::new()),
+            pin_unlock_lock: Mutex::new(()),
+            flush_lock: tauri::async_runtime::Mutex::new(()),
+            item_writes: Mutex::new(HashMap::new()),
+        };
+        let shown = rt.with_session(|_, _, sess| Ok(sess.visible_item(&id).cloned())).unwrap().unwrap();
+        assert_eq!(shown.username.as_deref(), Some("new-user"));
+
+        // A pull of another device's rename does not hide the queued edit, and the server copy
+        // stays what the server holds.
+        rt.with_session(|_, _, sess| {
+            let mut renamed = server_copy.clone();
+            renamed.title = "Renamed on phone".into();
+            sess.vault_state.items.insert(id.clone(), renamed);
+            sess.vault_state.revisions.insert(id.clone(), 2);
+            sess.rebuild_indexes();
+            Ok(())
+        })
+        .unwrap();
+        let shown = rt.with_session(|_, _, sess| Ok(sess.visible_item(&id).cloned())).unwrap().unwrap();
+        assert_eq!(shown.username.as_deref(), Some("new-user"));
+        assert_eq!(rt.with_session(|_, _, sess| Ok(sess.all_items().len())).unwrap(), 1);
+
+        // The next save edits what is shown, so the queued op keeps the first edit, and its base
+        // stays the first edit's base.
+        let mut next = shown.clone();
+        next.notes = Some("more".into());
+        let req = rt
+            .with_session(|_, _, sess| SyncEngine::prepare_put(&sess.keys, &next, 2, "2026-12-01T02:00:00Z").map_err(|e| e.to_string()))
+            .unwrap();
+        queue_mutation(&rt, &id, Some(next), &req).unwrap();
+        let op = rt.with_session(|conn, _, sess| Ok(pending_ops::queued_op(conn, &sess.keys, &id))).unwrap();
+        match op {
+            Some(QueuedOp::Upsert { base_revision, base, item }) => {
+                assert_eq!((item.username.as_deref(), item.notes.as_deref()), (Some("new-user"), Some("more")));
+                assert_eq!((base_revision, base.map(|b| b.title.clone())), (1, Some("GitHub".to_string())));
+            }
+            _ => panic!("expected a queued upsert"),
+        }
+    }
+    #[test]
+    fn a_flush_push_that_fails_offline_never_replaces_what_the_user_queued_meanwhile() {
+        for user_deletes in [false, true] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE encrypted_items (
+                   id TEXT PRIMARY KEY, revision INTEGER NOT NULL, version TEXT NOT NULL,
+                   nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, deleted INTEGER NOT NULL,
+                   updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE pending_ops (
+                   item_id TEXT PRIMARY KEY, op_id TEXT NOT NULL,
+                   nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, queued_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            let keys = UnlockedKeys::from_parts([0x33; 32], [0x44; 32]);
+            let item = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+            let id = item.id.clone();
+            upsert_encrypted_item(&conn, &keys.encrypt_item(&item, 1, "2026-12-01T00:00:00Z").unwrap()).unwrap();
+            let state = load_state(&conn, &keys).unwrap();
+            // Nothing listens on port 1: every push fails as offline.
+            let rt = SharedRuntime {
+                conn: Mutex::new(conn),
+                unlocked: Mutex::new(Some(UnlockedSession::new(keys, "tok".into(), "http://127.0.0.1:1".into(), state, (HashSet::new(), HashMap::new())))),
+                ephemeral_pin: Mutex::new(None),
+                gen_history: Mutex::new(Vec::new()),
+                pin_unlock_lock: Mutex::new(()),
+                flush_lock: tauri::async_runtime::Mutex::new(()),
+            item_writes: Mutex::new(HashMap::new()),
+            };
+            // The flush is pushing the merged item M when the user saves N (or deletes the item).
+            let mut merged = item.clone();
+            merged.title = "Renamed on phone".into();
+            let req_m = rt.with_session(|_, _, s| SyncEngine::prepare_put(&s.keys, &merged, 1, "t").map_err(|e| e.to_string())).unwrap();
+            if user_deletes {
+                let req_d = rt.with_session(|_, _, s| SyncEngine::prepare_delete(&s.keys, &id, 1, "2026-12-01T01:00:00Z").map_err(|e| e.to_string())).unwrap();
+                queue_mutation(&rt, &id, None, &req_d).unwrap();
+            } else {
+                let mut newer = item.clone();
+                newer.password = Some("NEW-SECRET".into());
+                let req_n = rt.with_session(|_, _, s| SyncEngine::prepare_put(&s.keys, &newer, 1, "t").map_err(|e| e.to_string())).unwrap();
+                queue_mutation(&rt, &id, Some(newer), &req_n).unwrap();
+            }
+            let pushed = tauri::async_runtime::block_on(push_item_mutation(&rt, id.clone(), req_m, Some(merged)));
+            assert_eq!(pushed, Ok(false));
+            let op = rt.with_session(|conn, _, s| Ok(pending_ops::queued_op(conn, &s.keys, &id))).unwrap();
+            match (user_deletes, op) {
+                (true, Some(QueuedOp::Delete { .. })) => {}
+                (false, Some(QueuedOp::Upsert { item, .. })) => assert_eq!(item.password.as_deref(), Some("NEW-SECRET")),
+                (_, other) => panic!("the user's queued {} was replaced: {:?}", if user_deletes { "delete" } else { "edit" }, other.map(|o| matches!(o, QueuedOp::Delete { .. }))),
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_that_saw_the_item_queued_and_is_stored_after_that_edit_landed_keeps_the_phones_rename() {
+        use std::io::{Read, Write};
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE encrypted_items (
+               id TEXT PRIMARY KEY, revision INTEGER NOT NULL, version TEXT NOT NULL,
+               nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, deleted INTEGER NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE pending_ops (
+               item_id TEXT PRIMARY KEY, op_id TEXT NOT NULL,
+               nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, queued_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let keys = UnlockedKeys::from_parts([0x33; 32], [0x44; 32]);
+        let orig = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        let id = orig.id.clone();
+        let mut renamed = orig.clone();
+        renamed.title = "Renamed on phone".into();
+        renamed.updated_at = "2026-12-01T01:00:00Z".into();
+        // The phone's rename is already pulled (revision 2); this device's offline edit is queued at 1.
+        upsert_encrypted_item(&conn, &keys.encrypt_item(&renamed, 2, "2026-12-01T01:00:00Z").unwrap()).unwrap();
+        let mut first = orig.clone();
+        first.notes = Some("first".into());
+        pending_ops::enqueue(&conn, &keys, &id, &QueuedOp::Upsert { base_revision: 1, base: Some(orig.clone()), item: first.clone() }).unwrap();
+        let state = load_state(&conn, &keys).unwrap();
+        let overlay = pending_ops::hydrate_overlay(&conn, &keys);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rt = Arc::new(SharedRuntime {
+            conn: Mutex::new(conn),
+            unlocked: Mutex::new(Some(UnlockedSession::new(keys, "tok".into(), format!("http://127.0.0.1:{port}"), state, overlay))),
+            ephemeral_pin: Mutex::new(None),
+            gen_history: Mutex::new(Vec::new()),
+            pin_unlock_lock: Mutex::new(()),
+            flush_lock: tauri::async_runtime::Mutex::new(()),
+            item_writes: Mutex::new(HashMap::new()),
+        });
+        let (rt2, id2) = (Arc::clone(&rt), id.clone());
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 65536];
+            let _ = sock.read(&mut buf);
+            // The merged push is in flight. The user saves what is shown (the first edit) again:
+            // save_item builds the request...
+            let mut second = rt2.with_session(|_, _, s| Ok(s.visible_item(&id2).cloned())).unwrap().unwrap();
+            assert_eq!(second.notes.as_deref(), Some("first"));
+            second.notes = Some("second".into());
+            second.updated_at = Utc::now().to_rfc3339(); // as save_item does
+            let req = rt2.with_session(|_, _, s| {
+                let expected = s.vault_state.revisions.get(&id2).copied().unwrap_or(0);
+                SyncEngine::prepare_put(&s.keys, &second, expected, "2026-12-01T02:00:00Z").map_err(|e| e.to_string())
+            }).unwrap();
+            // ...as save_or_queue does: it reads the base and finds the item queued.
+            let base = rt2.with_session(|_, _, s| Ok((s.vault_state.revisions.get(&id2).copied().unwrap_or(0), s.vault_state.items.get(&id2).cloned()))).unwrap();
+            let joined = rt2
+                .with_session(|c, _, s| Ok(pending_ops::queued_row(c, &s.keys, &id2).map(|(op_id, op)| Joined { op_id, op })))
+                .unwrap();
+            assert!(joined.is_some());
+            let body = format!("{{\"id\":\"{id2}\",\"item_revision\":3,\"sync_seq\":3}}");
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            drop(sock);
+            // ...and the flush settles (on another thread) before queue_mutation runs.
+            while rt2.with_session(|c, _, _| Ok(pending_ops::has(c, &id2))).unwrap() {
+                std::thread::yield_now();
+            }
+            queue_mutation_on(&rt2, &id2, Some(second), &req, Some(base), joined).unwrap();
+        });
+        let _ = tauri::async_runtime::block_on(flush_pending_ops(&rt));
+        server.join().unwrap();
+        let out = rt
+            .with_session(|conn, _, s| {
+                let op = pending_ops::queued_op(conn, &s.keys, &id).unwrap();
+                let plan = pending_ops::plan_pushes(&s.keys, &s.vault_state, &id, op)?;
+                Ok(plan.pushes.into_iter().find(|(pid, _, _)| *pid == id).and_then(|(_, _, it)| it).unwrap())
+            })
+            .unwrap();
+        assert_eq!(out.notes.as_deref(), Some("second"));
+        assert_eq!(out.title, "Renamed on phone", "the phone's rename is lost");
+    }
+
+    fn test_runtime(port: u16, setup: impl FnOnce(&Connection, &UnlockedKeys)) -> Arc<SharedRuntime> {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE encrypted_items (
+               id TEXT PRIMARY KEY, revision INTEGER NOT NULL, version TEXT NOT NULL,
+               nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, deleted INTEGER NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE pending_ops (
+               item_id TEXT PRIMARY KEY, op_id TEXT NOT NULL,
+               nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, queued_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let keys = UnlockedKeys::from_parts([0x33; 32], [0x44; 32]);
+        setup(&conn, &keys);
+        let state = load_state(&conn, &keys).unwrap();
+        let overlay = pending_ops::hydrate_overlay(&conn, &keys);
+        Arc::new(SharedRuntime {
+            conn: Mutex::new(conn),
+            unlocked: Mutex::new(Some(UnlockedSession::new(keys, "tok".into(), format!("http://127.0.0.1:{port}"), state, overlay))),
+            ephemeral_pin: Mutex::new(None),
+            gen_history: Mutex::new(Vec::new()),
+            pin_unlock_lock: Mutex::new(()),
+            flush_lock: tauri::async_runtime::Mutex::new(()),
+            item_writes: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[test]
+    fn a_direct_save_that_fails_after_a_pull_keeps_the_phones_rename() {
+        use std::io::{Read, Write};
+        let orig = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        let id = orig.id.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let o2 = orig.clone();
+        let rt = test_runtime(port, |c, k| upsert_encrypted_item(c, &k.encrypt_item(&o2, 1, "2026-12-01T00:00:00Z").unwrap()).unwrap());
+        let (rt2, id2, o3) = (Arc::clone(&rt), id.clone(), orig.clone());
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 65536];
+            let _ = sock.read(&mut buf);
+            // While the save is in flight, sync_vault pulls the phone's rename.
+            rt2.with_session(|_, _, s| {
+                let mut renamed = o3.clone();
+                renamed.title = "Renamed on phone".into();
+                s.vault_state.items.insert(id2.clone(), renamed);
+                s.vault_state.revisions.insert(id2.clone(), 2);
+                Ok(())
+            }).unwrap();
+            let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        });
+        let mut mine = orig.clone();
+        mine.notes = Some("mine".into());
+        let _ = tauri::async_runtime::block_on(save_or_queue(&rt, id.clone(), Some(mine)));
+        server.join().unwrap();
+        let out = rt.with_session(|conn, _, s| {
+            let op = pending_ops::queued_op(conn, &s.keys, &id).expect("queued");
+            let plan = pending_ops::plan_pushes(&s.keys, &s.vault_state, &id, op)?;
+            Ok(plan.pushes.into_iter().find(|(pid, _, _)| *pid == id).and_then(|(_, _, it)| it).unwrap())
+        }).unwrap();
+        assert_eq!(out.notes.as_deref(), Some("mine"));
+        assert_eq!(out.title, "Renamed on phone", "the phone's rename is lost");
+    }
+
+    #[test]
+    fn a_delete_that_found_an_edit_queued_stored_after_it_landed_as_queued_leaves_no_copy() {
+        use std::io::{Read, Write};
+        let orig = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        let id = orig.id.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let o2 = orig.clone();
+        let rt = test_runtime(port, |c, k| {
+            upsert_encrypted_item(c, &k.encrypt_item(&o2, 1, "2026-12-01T00:00:00Z").unwrap()).unwrap();
+            let mut first = o2.clone();
+            first.notes = Some("first".into());
+            pending_ops::enqueue(c, k, &o2.id, &QueuedOp::Upsert { base_revision: 1, base: Some(o2.clone()), item: first }).unwrap();
+        });
+        let (rt2, id2) = (Arc::clone(&rt), id.clone());
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 65536];
+            let _ = sock.read(&mut buf);
+            // The queued edit is in flight (direct). The user deletes the item: save_or_queue_now
+            // builds the request and reads the queued op...
+            let req = rt2.with_session(|_, _, s| SyncEngine::prepare_delete(&s.keys, &id2, 1, "2026-12-01T02:00:00Z").map_err(|e| e.to_string())).unwrap();
+            let base = rt2.with_session(|_, _, s| Ok((s.vault_state.revisions.get(&id2).copied().unwrap_or(0), s.vault_state.items.get(&id2).cloned()))).unwrap();
+            let joined = rt2
+                .with_session(|c, _, s| Ok(pending_ops::queued_row(c, &s.keys, &id2).map(|(op_id, op)| Joined { op_id, op })))
+                .unwrap();
+            assert!(joined.is_some());
+            let body = format!("{{\"id\":\"{id2}\",\"item_revision\":2,\"sync_seq\":2}}");
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            drop(sock);
+            // ...and the flush settles before queue_mutation_on runs.
+            while rt2.with_session(|c, _, _| Ok(pending_ops::has(c, &id2))).unwrap() {
+                std::thread::yield_now();
+            }
+            queue_mutation_on(&rt2, &id2, None, &req, Some(base), joined).unwrap();
+        });
+        let _ = tauri::async_runtime::block_on(flush_pending_ops(&rt));
+        server.join().unwrap();
+        let ids = rt.with_session(|conn, _, s| {
+            let op = pending_ops::queued_op(conn, &s.keys, &id).unwrap();
+            let plan = pending_ops::plan_pushes(&s.keys, &s.vault_state, &id, op)?;
+            Ok(plan.pushes.into_iter().map(|(pid, _, it)| (pid, it.map(|i| i.title.clone()))).collect::<Vec<_>>())
+        }).unwrap();
+        assert_eq!(ids, vec![(id.clone(), None)], "a conflict copy of the item the user deleted is pushed");
+    }
+
+    #[test]
+    fn trash_applies_to_the_item_as_the_previous_save_left_it() {
+        // Offline (nothing listens on port 1): the save is queued, then Trash reads the item inside
+        // its write turn, so the trashed item keeps the save's edit.
+        let orig = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        let id = orig.id.clone();
+        let o2 = orig.clone();
+        let rt = test_runtime(1, |c, k| upsert_encrypted_item(c, &k.encrypt_item(&o2, 1, "2026-12-01T00:00:00Z").unwrap()).unwrap());
+        let mut edited = orig.clone();
+        edited.notes = Some("edited".into());
+        tauri::async_runtime::block_on(save_or_queue(&rt, id.clone(), Some(edited))).unwrap();
+        let at = "2026-12-01T03:00:00Z".to_string();
+        tauri::async_runtime::block_on(write_item(&rt, id.clone(), ItemWrite::Edit(Box::new(move |mut item| {
+            item.trashed_at = Some(at);
+            item
+        }))))
+        .unwrap();
+        match rt.with_session(|conn, _, s| Ok(pending_ops::queued_op(conn, &s.keys, &id))).unwrap() {
+            Some(QueuedOp::Upsert { item, base_revision, .. }) => {
+                assert_eq!((item.notes.as_deref(), item.trashed_at.is_some()), (Some("edited"), true));
+                assert_eq!(base_revision, 1);
+            }
+            _ => panic!("expected a queued upsert"),
+        }
+    }
+
+    #[test]
+    fn empty_trash_after_a_restore_keeps_the_restored_item() {
+        // Offline (port 1): the restore is queued; Empty Trash then checks the item in its own turn.
+        let mut trashed = VaultItem::new_login("GitHub", "2026-12-01T00:00:00Z");
+        trashed.trashed_at = Some("2026-12-01T01:00:00Z".into());
+        let id = trashed.id.clone();
+        let t2 = trashed.clone();
+        let rt = test_runtime(1, |c, k| upsert_encrypted_item(c, &k.encrypt_item(&t2, 1, "2026-12-01T01:00:00Z").unwrap()).unwrap());
+        tauri::async_runtime::block_on(write_item(&rt, id.clone(), ItemWrite::Edit(Box::new(|mut it| {
+            it.trashed_at = None;
+            it
+        }))))
+        .unwrap();
+        tauri::async_runtime::block_on(write_item(&rt, id.clone(), ItemWrite::DeleteIf(Box::new(|it| it.is_trashed())))).unwrap();
+        match rt.with_session(|conn, _, s| Ok(pending_ops::queued_op(conn, &s.keys, &id))).unwrap() {
+            Some(QueuedOp::Upsert { item, .. }) => assert!(item.trashed_at.is_none()),
+            _ => panic!("the restore should still be queued, not replaced by a delete"),
+        }
     }
 }

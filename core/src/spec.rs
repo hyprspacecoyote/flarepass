@@ -212,19 +212,73 @@ pub fn check_item(item: &VaultItem, target: &str, never_fill: &[String]) -> Opti
     None
 }
 
-/// Every host of `test-vectors/psl-v1.tsv` (all Public Suffix List rules, plus one and two
-/// labels below each) and the hosts the PSL never covers.
+/// Public Suffix List rules the generator builds hosts on when no list file is given: ICANN and
+/// private-section rules, one to three labels, wildcard and exception rules, and IDN suffixes.
+const SAMPLE_RULES: &[&str] = &[
+    "com", "net", "org", "io", "app", "dev", "uk", "co.uk", "ac.uk", "gov.uk", "ltd.uk", "com.au", "net.au",
+    "jp", "co.jp", "tokyo.jp", "de", "fr", "gouv.fr", "br", "com.br", "cn", "com.cn", "in", "co.in", "us",
+    "ny.us", "k12.ny.us", "github.io", "gitlab.io", "herokuapp.com", "blogspot.com", "appspot.com",
+    "cloudfront.net", "s3.amazonaws.com", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
+    "azurewebsites.net", "*.ck", "!www.ck", "*.kawasaki.jp", "!city.kawasaki.jp", "*.compute.amazonaws.com",
+    "рф", "中国", "公司.cn", "xn--p1ai", "москва",
+];
+
+/// The Public Suffix List rules to test: every rule of the list at `FLAREPASS_PSL_FILE` (a copy of
+/// <https://publicsuffix.org/list/public_suffix_list.dat>) when set, otherwise `SAMPLE_RULES`.
+pub fn psl_rules() -> Vec<String> {
+    match std::env::var("FLAREPASS_PSL_FILE") {
+        Ok(path) => std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("FLAREPASS_PSL_FILE={path}: {e}"))
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .map(str::to_string)
+            .collect(),
+        Err(_) => SAMPLE_RULES.iter().map(|r| r.to_string()).collect(),
+    }
+}
+
+/// Hosts built on one rule, each with the registrable domain it belongs to (`None` for a bare
+/// public suffix): the suffix itself and one and two labels below it. A wildcard rule `*.x` gets
+/// a label in place of `*`; an exception rule `!y.x` makes `y.x` itself registrable. Hosts are
+/// ASCII (Punycode). `None` when the bundled `psl` crate does not know the rule (a list file
+/// newer than the crate).
+pub fn rule_hosts(rule: &str) -> Option<Vec<(String, Option<String>)>> {
+    let ascii = |h: &str| -> Option<String> {
+        let url = url::Url::parse(&format!("https://{h}/")).ok()?;
+        Some(url.host_str()?.to_string())
+    };
+    if let Some(exception) = rule.strip_prefix('!') {
+        let site = ascii(exception)?;
+        if psl::domain_str(&site) != Some(site.as_str()) {
+            return None;
+        }
+        return Some(vec![(site.clone(), Some(site.clone())), (format!("fp-b.{site}"), Some(site))]);
+    }
+    let suffix = ascii(&rule.replacen("*.", "fp-w.", 1))?;
+    let site = format!("fp-a.{suffix}");
+    if psl::suffix_str(&site) != Some(suffix.as_str()) {
+        return None;
+    }
+    let mut hosts = vec![(site.clone(), Some(site.clone())), (format!("fp-b.{site}"), Some(site))];
+    if !rule.starts_with("*.") {
+        hosts.push((suffix, None));
+    }
+    Some(hosts)
+}
+
+/// The hosts of `psl_rules()` and the hosts the PSL never covers.
 pub fn host_pool() -> &'static [&'static str] {
     static POOL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     POOL.get_or_init(build_pool)
 }
 
 fn build_pool() -> Vec<&'static str> {
-    const PSL: &str = include_str!("../../test-vectors/psl-v1.tsv");
-    let mut hosts: Vec<&'static str> = PSL
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .filter_map(|l| l.split('\t').next())
+    let mut hosts: Vec<&'static str> = psl_rules()
+        .iter()
+        .filter_map(|r| rule_hosts(r))
+        .flatten()
+        .map(|(h, _)| &*Box::leak(h.into_boxed_str()))
         .collect();
     hosts.extend([
         "github.com", "paypal.com", "bank.example.com", "alice.github.io", "money.x.com", "localhost",

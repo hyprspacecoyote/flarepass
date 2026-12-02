@@ -55,14 +55,16 @@ stateless matcher.
 | Check | Size | Result |
 | --- | ---: | --- |
 | Property test over generated (login, page, never-fill) cases (`core/tests/autofill_invariant.rs`) | 500,000 (release run); 50,000 in every `check.sh` | 0 violations |
-| cargo-fuzz `autofill` target, same properties (`fuzz/`) | 12,000,000 executions (8 × 1.5M, libFuzzer, no sanitizer) + 1,000,000 under AddressSanitizer | 0 crashes, 0 violations |
-| Every Public Suffix List entry: a login under it is never offered on a sibling registrable domain or on `www.<suffix>`, and is offered on its own host | 10,512 entries (PSL 2026-11-29) | 0 violations |
+| cargo-fuzz `autofill` target, same properties (`fuzz/`) | 12,000,000 executions (8 × 1.5M, libFuzzer, no sanitizer) + 1,000,000 under AddressSanitizer, hosts from every PSL rule | 0 crashes, 0 violations |
+| Every Public Suffix List rule: a login under it is never offered on a sibling registrable domain or on `www.<suffix>`, and is offered on its own host | 10,525 rules (PSL 2026-12-01, `psl` 2.1.269); 50 sample rules in every `check.sh` | 0 violations |
 | Regression vectors, replayed on native Rust, WebAssembly and Swift/UniFFI (`test-vectors/autofill-regressions.jsonl`) | 34 | pass on all three |
 | Browser gauntlet, inline menu: look-alike, typosquat, private-suffix sibling, IDN homograph, http downgrade, iframes, bad passkey RP IDs | S83–S96 | refused |
 | Browser gauntlet, every other entrypoint: the popup's site list and the popup's Fill button for every saved login, on six attacker pages, with a positive control | S99 | refused (mutation-tested: forcing the bypass makes S99 fail) |
 
-The generator draws hosts from all 31,528 hosts of `test-vectors/psl-v1.tsv`, then mutates
-them into subdomains, siblings under the same suffix, Cyrillic homoglyphs, upper case,
+The generator draws hosts from Public Suffix List rules (each rule, and one and two labels below
+it): a built-in sample of 50 rules covering ICANN and private-section, wildcard, exception and
+IDN rules, or every rule of the list when `FLAREPASS_PSL_FILE` points at a copy of it. It then
+mutates them into subdomains, siblings under the same suffix, Cyrillic homoglyphs, upper case,
 stacked `www.` prefixes,
 trailing dots, unrelated hosts, IPv4 spellings (`127.1`, `0x7f000001`, `2130706433`), IPv6
 (`[::1]`, `[0:0:0:0:0:0:0:1]`), `localhost`, and userinfo in both directions. Scheme, port and
@@ -72,8 +74,8 @@ path are chosen independently.
 
 | What | Where it came from | Fix | Vectors |
 | --- | --- | --- | --- |
-| A `regex` rule filled a plain-`http://` page, e.g. the Bitwarden-style `^https?://bank\.example\.com/`, or an unanchored `x.com` on `http://money.x.com/login`. All three pre-collapse implementations (Rust, TypeScript, Swift) did this. | property test, first run | The downgrade check moved to the top of `match_uri_rule`, so it applies to every mode; rules also never match non-web pages (`javascript:`, `data:`). | 8 vectors; corpus lines 4950 and 5015 superseded (`corpus-v1.superseded.json`) |
-| `www.` stripping crossed a public-suffix boundary. A login for `github.io` or `co.uk` was offered on `www.github.io` / `www.co.uk`, and on `www.www.github.io`, because `site_group_key` normalized an already-normalized host a second time. Every pre-collapse implementation normalized `www.co.uk` to `co.uk`. | review round 1 (both reviewers). The first spec reused `normalize_host` for its hosts and so could not see it; the spec now derives hosts independently and the generator stacks `www.` | `www.` is stripped only when the registrable domain stays the same; registrable domains are computed once from the normalized host | 7 vectors; 15 corpus lines superseded |
+| A `regex` rule filled a plain-`http://` page, e.g. the Bitwarden-style `^https?://bank\.example\.com/`, or an unanchored `x.com` on `http://money.x.com/login`. All three pre-collapse implementations (Rust, TypeScript, Swift) did this. | property test, first run | The downgrade check moved to the top of `match_uri_rule`, so it applies to every mode; rules also never match non-web pages (`javascript:`, `data:`). | 8 vectors |
+| `www.` stripping crossed a public-suffix boundary. A login for `github.io` or `co.uk` was offered on `www.github.io` / `www.co.uk`, and on `www.www.github.io`, because `site_group_key` normalized an already-normalized host a second time. Every pre-collapse implementation normalized `www.co.uk` to `co.uk`. | review round 1 (both reviewers). The first spec reused `normalize_host` for its hosts and so could not see it; the spec now derives hosts independently and the generator stacks `www.` | `www.` is stripped only when the registrable domain stays the same; registrable domains are computed once from the normalized host | 7 vectors |
 
 ## Only one code path decides
 
@@ -106,10 +108,23 @@ behaviour and the extension's source. QuickType suggestions never fill silently:
 - **`regex` and `starts_with` rules** match what the user wrote. `starts_with` stays within one
   origin; a `regex` can name any site, but never a plain-http one.
 
+## Re-running the proof against the whole list
+
+```bash
+curl -o /tmp/public_suffix_list.dat https://publicsuffix.org/list/public_suffix_list.dat
+cd core
+FLAREPASS_PSL_FILE=/tmp/public_suffix_list.dat FLAREPASS_SPEC_CASES=500000 \
+  cargo test --release --test autofill_invariant -- --nocapture
+```
+
+The test fails if the list has a rule the bundled `psl` crate does not know: the matcher uses
+that crate, so such a suffix's tenants would count as one site. Update the crate when it does.
+
 ## Re-running the fuzzer
 
 ```bash
 cd fuzz
+export FLAREPASS_PSL_FILE=/tmp/public_suffix_list.dat   # optional: hosts from every rule, not the sample
 cargo +nightly fuzz build -s none autofill
 # 8 workers × 1.5M executions; -entropic=0 keeps libFuzzer's own bookkeeping small
 target/aarch64-apple-darwin/release/autofill -runs=1500000 -max_len=64 -entropic=0 -jobs=8 -workers=8

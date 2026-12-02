@@ -76,6 +76,16 @@ export function randomBytes(len: number): Uint8Array {
 
 export const defaultKdf = () => op<{ kdf: KdfParams }>({ op: "default_kdf" }).kdf;
 
+/** What reached the server for an item while a newer edit of it stayed queued (`sync::Landed`). */
+export type Landed =
+  | { kind: "as_queued"; revision: number; item: VaultItem | null }
+  | { kind: "resolved"; predecessor: VaultItem | null };
+
+/** The base a queued edit continues from once the edit queued before it landed (`SyncEngine::rebase_queued`). */
+export function rebaseQueued(landed: Landed, baseRevision: number | null, base: VaultItem | null) {
+  return op<{ base_revision: number | null; base: VaultItem | null }>({ op: "rebase_queued", landed, base_revision: baseRevision, base });
+}
+
 export function assertNoKdfDowngrade(pinned: KdfParams, incoming: KdfParams): void {
   op({ op: "kdf_no_downgrade", pinned, incoming });
 }
@@ -241,11 +251,12 @@ export class VaultSession {
     return this.op<{ item: VaultItem }>({ op: "session_prepare_save", item, now }).item;
   }
 
-  /** The writes to make for a queued edit (`SyncEngine::plan_flush`). Empty = nothing left to do. */
+  /** The writes for a queued edit, and whether it goes out as queued (`direct`: the server has not moved). */
   planFlush(itemId: string, item: VaultItem | null, base: VaultItem | null, baseRevision: number | null, deletedAt: string, now: string) {
     return this.op<{
       pushes: Array<{ kind: "upsert"; item: VaultItem } | { kind: "delete"; item_id: string; deleted_at: string }>;
-    }>({ op: "session_plan_flush", item_id: itemId, item, base, base_revision: baseRevision, deleted_at: deletedAt, now }).pushes;
+      direct: boolean;
+    }>({ op: "session_plan_flush", item_id: itemId, item, base, base_revision: baseRevision, deleted_at: deletedAt, now });
   }
 
   /** The server revision of an item (0 if never saved) and whether it is deleted for good. */

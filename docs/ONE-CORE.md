@@ -16,8 +16,12 @@ host normalisation and the Public Suffix List, login matching, never-fill, WebAu
 search, vault health, HIBP hashing, TOTP, the generator, and the Bitwarden, 1Password, CSV and
 Ente importers.
 
-`test-vectors/CORPUS.md` records how this was proven to match the three implementations it
-replaced.
+Before the TypeScript and Swift copies were deleted, a corpus of 6,010 cases and every Public
+Suffix List rule were recorded from all three implementations and replayed against the core on
+each runtime, with every difference resolved or documented. That data was only needed for the
+switch and is not in the repository. What remains is the differential oracle
+(`extension/src/lib/differential.oracle.test.ts`: native Rust, WebAssembly and Swift must agree
+byte for byte on 12,000+ generated cases) and the autofill regression vectors.
 
 ## What stays outside the core, and why
 
@@ -34,15 +38,19 @@ replaced.
 
 ## Notes
 
-- The bridge still has operations that take or return raw master and wrap keys
-  (`derive_master_key`, `split_master_key`, `unlock_from_master`, `wrap_vault_key`,
-  `unwrap_vault_key`, `new_vault_key`). The frozen corpus and the differential oracle call them
-  to pin the format. App code uses the `key_*` operations (`MasterKey` in `core.ts`), which keep
-  those keys inside Rust.
+- The bridge still has operations that take or return raw master, wrap or vault keys
+  (`split_master_key`, `unlock_from_master`, `wrap_vault_key`, `unwrap_vault_key`). The
+  differential oracle and the extension's and Swift's own tests call them to pin the format.
+  App code uses the `key_*` operations (`MasterKey` in `core.ts`), which keep the master and
+  wrap keys inside Rust.
 - An item envelope whose JSON no longer fits the item model (for example a passkey with no
   `rp_id`, which the old TypeScript importer could write) is skipped on unlock and fails an
-  all-or-nothing pull. The desktop app behaves the same, and the corpus contains no such
-  envelope.
+  all-or-nothing pull. The desktop app behaves the same.
+- A queued edit made while an earlier edit of the same item was being pushed continues from
+  what landed (`SyncEngine::rebase_queued`). If the earlier edit was merged with another
+  device's change, the newer one is merged again rather than pushed over it. A queued delete in
+  that position keeps the merged content as a conflict copy, as any delete of an item changed
+  elsewhere does.
 
 ## Building
 

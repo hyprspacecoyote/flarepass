@@ -215,7 +215,7 @@ fn merge_keyed<T: Clone + PartialEq, K: Eq + std::hash::Hash + Clone>(
                 _ => Some(x),
             },
             // Present on one side only: removed by the other if `base` had it.
-            (Some(x), None) | (None, Some(x)) => if in_b.is_some() && b.is_some() { None } else { Some(x) },
+            (Some(x), None) | (None, Some(x)) => if in_b.is_some() { None } else { Some(x) },
             (None, None) => None,
         };
         if let Some(v) = chosen {
@@ -223,6 +223,63 @@ fn merge_keyed<T: Clone + PartialEq, K: Eq + std::hash::Hash + Clone>(
         }
     }
     out
+}
+
+/// `a <= b` for two RFC 3339 timestamps, compared as instants: clients write `...Z` and
+/// `...+00:00`, with and without fractions. Falls back to comparing the text when one does not parse.
+fn not_after(a: &str, b: &str) -> bool {
+    match (rfc3339_instant(a), rfc3339_instant(b)) {
+        (Some(x), Some(y)) => x <= y,
+        _ => a <= b,
+    }
+}
+
+/// Seconds since the Unix epoch and nanoseconds, for `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`.
+fn rfc3339_instant(s: &str) -> Option<(i64, u32)> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let t = s.get(r)?;
+        if t.bytes().all(|c| c.is_ascii_digit()) { t.parse().ok() } else { None }
+    };
+    let (y, mo, d, h, mi, sec) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let mut i = 19;
+    let mut nanos = 0u32;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let frac = &s[start..i];
+        if frac.is_empty() {
+            return None;
+        }
+        let digits: String = frac.chars().chain(std::iter::repeat('0')).take(9).collect();
+        nanos = digits.parse().ok()?;
+    }
+    let offset = match s.get(i..)? {
+        "Z" | "z" => 0,
+        tz if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' => {
+            let (oh, om) = (num(i + 1..i + 3)?, num(i + 4..i + 6)?);
+            let v = oh * 3600 + om * 60;
+            if tz.starts_with('-') { -v } else { v }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let (y2, m2) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * m2 + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + h * 3600 + mi * 60 + sec - offset, nanos))
 }
 
 /// Keys for entries identified by `id`, made unique by occurrence (two custom fields may share
@@ -249,16 +306,50 @@ pub enum Push {
     Delete { item_id: String, deleted_at: String },
 }
 
+/// What reached the server for an item while a newer edit of the same item stayed queued.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Landed {
+    /// The earlier edit went out exactly as queued (the server had not moved), at `revision`.
+    AsQueued { revision: u64, item: Option<VaultItem> },
+    /// The earlier edit went through the conflict policy (merged, copied or dropped).
+    /// `predecessor` is the item it carried (`None` for a delete).
+    Resolved { predecessor: Option<VaultItem> },
+}
+
 pub struct SyncEngine;
 
 impl SyncEngine {
+    /// Whether `plan_flush` pushes an edit queued at `base_revision` as it is: the server has not
+    /// moved since.
+    pub fn unchanged_since(state: &LocalVaultState, item_id: &str, base_revision: Option<u64>) -> bool {
+        base_revision == Some(state.revisions.get(item_id).copied().unwrap_or(0)) && !state.tombstoned.contains(item_id)
+    }
+
+    /// The base (`base_revision`, `base`) a queued edit continues from once the edit queued before
+    /// it for the same item has landed. The newer edit was made on top of the earlier one.
+    ///
+    /// - The earlier edit landed as queued: the server holds this device's own write, so the newer
+    ///   edit continues from it and can go out directly.
+    /// - Otherwise the server holds something the newer edit never saw (another device's change,
+    ///   merged in). The newer edit keeps its old `base_revision`, so the server still counts as
+    ///   moved, and takes the earlier edit as its merge base: the next flush merges only this
+    ///   device's newer changes into what is there.
+    pub fn rebase_queued(landed: Landed, base_revision: Option<u64>, base: Option<VaultItem>) -> (Option<u64>, Option<VaultItem>) {
+        match landed {
+            Landed::AsQueued { revision, item } => (Some(revision), item),
+            Landed::Resolved { predecessor: Some(item) } => (base_revision, Some(item)),
+            Landed::Resolved { predecessor: None } => (base_revision, base),
+        }
+    }
+
     /// What to push for a queued edit made when the server was at `base_revision` (None for an
     /// edit queued without one: always treated as a conflict). If the server has not moved, the
     /// edit itself; otherwise `resolve_conflict` against the current server state.
     pub fn plan_flush(state: &LocalVaultState, item_id: &str, pending: PendingOp, base_revision: Option<u64>, now_iso: &str) -> Vec<Push> {
         let server_rev = state.revisions.get(item_id).copied().unwrap_or(0);
         let server_tomb = state.tombstoned.contains(item_id);
-        if base_revision == Some(server_rev) && !server_tomb {
+        if Self::unchanged_since(state, item_id, base_revision) {
             return match pending {
                 PendingOp::Upsert { local, .. } => vec![Push::Upsert { item: *local }],
                 PendingOp::Delete { item_id, deleted_at } => vec![Push::Delete { item_id, deleted_at }],
@@ -266,7 +357,7 @@ impl SyncEngine {
         }
         if let (None, PendingOp::Delete { item_id, deleted_at }) = (base_revision, &pending) {
             // Queued before revisions were recorded: delete as-is unless the item changed after the delete.
-            if state.items.get(item_id.as_str()).is_some_and(|it| it.updated_at.as_str() <= deleted_at.as_str()) && !server_tomb {
+            if state.items.get(item_id.as_str()).is_some_and(|it| not_after(&it.updated_at, deleted_at)) && !server_tomb {
                 return vec![Push::Delete { item_id: item_id.clone(), deleted_at: deleted_at.clone() }];
             }
         }
@@ -713,5 +804,47 @@ impl SyncEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_compare_as_instants() {
+        // The extension writes `Z` with milliseconds, desktop `+00:00` with nanoseconds.
+        assert!(not_after("2026-12-01T10:00:00.123Z", "2026-12-01T10:00:00.123456789+00:00"));
+        assert!(!not_after("2026-12-01T10:00:00.5Z", "2026-12-01T10:00:00+00:00"));
+        assert!(not_after("2026-12-01T10:00:00+00:00", "2026-12-01T10:00:00Z"));
+        assert!(not_after("2026-12-01T12:00:00+02:00", "2026-12-01T10:00:00Z"));
+        assert!(!not_after("2026-12-01T10:00:01-00:00", "2026-12-01T10:00:00Z"));
+        assert!(not_after("2024-02-29T23:59:59Z", "2024-03-01T00:00:00Z"));
+        assert!(not_after("1969-12-31T23:59:59Z", "1970-01-01T00:00:00Z"));
+        assert_eq!(rfc3339_instant("1970-01-01T00:00:00Z"), Some((0, 0)));
+        assert_eq!(rfc3339_instant("2000-03-01T00:00:00Z"), Some((951_868_800, 0)));
+        // Text that is not RFC 3339 falls back to comparing the text.
+        assert_eq!(rfc3339_instant("t"), None);
+        assert!(not_after("a", "b"));
+    }
+
+    #[test]
+    fn a_newer_queued_edit_continues_from_what_landed() {
+        let mut mine = VaultItem::new_login("Mine", "2026-12-01T00:00:00Z");
+        mine.notes = Some("first".into());
+        let old_base = VaultItem::new_login("Base", "2026-11-01T00:00:00Z");
+
+        // Landed as queued: continue from this device's own write.
+        let (rev, base) = SyncEngine::rebase_queued(Landed::AsQueued { revision: 7, item: Some(mine.clone()) }, Some(5), Some(old_base.clone()));
+        assert_eq!((rev, base.as_ref()), (Some(7), Some(&mine)));
+
+        // Merged with another device's change: keep the old revision (the server still counts as
+        // moved) and merge against the earlier edit.
+        let (rev, base) = SyncEngine::rebase_queued(Landed::Resolved { predecessor: Some(mine.clone()) }, Some(5), Some(old_base.clone()));
+        assert_eq!((rev, base.as_ref()), (Some(5), Some(&mine)));
+
+        // The earlier edit was a delete that went through the conflict policy: nothing changes.
+        let (rev, base) = SyncEngine::rebase_queued(Landed::Resolved { predecessor: None }, Some(5), Some(old_base.clone()));
+        assert_eq!((rev, base.as_ref()), (Some(5), Some(&old_base)));
     }
 }

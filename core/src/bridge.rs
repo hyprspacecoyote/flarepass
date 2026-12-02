@@ -61,7 +61,6 @@ enum Request {
     DefaultKdf {},
     ValidateKdf { kdf: KdfParams },
     KdfNoDowngrade { pinned: KdfParams, incoming: KdfParams },
-    DeriveMasterKey { password: String, kdf: KdfParams },
     KeyDerive { password: String, kdf: KdfParams },
     KeyUnwrap { key: u64, wrapped: WrappedVaultKey },
     KeyNewVault { key: u64 },
@@ -71,7 +70,6 @@ enum Request {
     WrapVaultKey { wrap_key_b64: String, vault_key_b64: String },
     UnwrapVaultKey { wrap_key_b64: String, wrapped: WrappedVaultKey },
     UnlockFromMaster { master_key_b64: String, wrapped: WrappedVaultKey },
-    NewVaultKey { wrap_key_b64: String },
     PinWrap { payload_b64: String, pin: String },
     PinUnwrap { pin: String, blob: PinWrappedKey },
     // ---- envelopes ----------------------------------------------------------------------
@@ -168,6 +166,11 @@ enum Request {
         now: String,
     },
     NormalizeServerOrigin { url: String },
+    RebaseQueued {
+        landed: crate::sync::Landed,
+        base_revision: Option<u64>,
+        base: Option<VaultItem>,
+    },
 }
 
 #[derive(Serialize)]
@@ -309,8 +312,13 @@ fn handle(req: Request, session: Option<u64>) -> R {
             with_session(session, |s| Ok(json!({ "item": s.prepare_save(item, &now) })))
         }
         Request::SessionPlanFlush { item_id, item, base, base_revision, deleted_at, now } => with_session(session, |s| {
-            Ok(json!({ "pushes": s.plan_flush(&item_id, item, base, base_revision, &deleted_at, &now) }))
+            let direct = s.flush_is_direct(&item_id, base_revision);
+            Ok(json!({ "pushes": s.plan_flush(&item_id, item, base, base_revision, &deleted_at, &now), "direct": direct }))
         }),
+        Request::RebaseQueued { landed, base_revision, base } => {
+            let (base_revision, base) = crate::sync::SyncEngine::rebase_queued(landed, base_revision, base);
+            Ok(json!({ "base_revision": base_revision, "base": base }))
+        }
         Request::SessionHealth {} => with_session(session, |s| {
             let logins: Vec<VaultItem> = s.items().cloned().collect();
             let report = crate::model::organize::analyze_vault_health(&logins);
@@ -333,10 +341,6 @@ fn handle(req: Request, session: Option<u64>) -> R {
         Request::ValidateKdf { kdf } => kdf.validate().map(|_| json!({})).map_err(err),
         Request::KdfNoDowngrade { pinned, incoming } => {
             KdfParams::assert_no_downgrade(&pinned, &incoming).map(|_| json!({})).map_err(err)
-        }
-        Request::DeriveMasterKey { password, kdf } => {
-            let mk = derive_master_key(&password, &kdf).map_err(err)?;
-            Ok(json!({ "master_key_b64": B64.encode(*mk) }))
         }
         Request::KeyDerive { password, kdf } => {
             let mk = derive_master_key(&password, &kdf).map_err(err)?;
@@ -386,7 +390,6 @@ fn handle(req: Request, session: Option<u64>) -> R {
             let vk = unwrap_vault_key(&wrap, &wrapped)?;
             Ok(json!({ "auth_key_b64": B64.encode(*auth), "vault_key_b64": B64.encode(*vk) }))
         }
-        Request::NewVaultKey { wrap_key_b64 } => new_vault_key(&*key32(&wrap_key_b64)?),
         Request::PinWrap { payload_b64, pin } => {
             let payload = Zeroizing::new(B64.decode(payload_b64).map_err(err)?);
             Ok(json!({ "blob": wrap_bytes_for_local_pin(&payload, &pin).map_err(err)? }))

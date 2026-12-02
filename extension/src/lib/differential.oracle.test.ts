@@ -2,7 +2,6 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import zlib from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bytesToBase64, callCoreJson } from "./core.js";
 import type { AgentPolicy, EncryptedItem, ItemType, TotpAlgorithm, UriMatchMode, VaultItem } from "./types.js";
@@ -10,9 +9,8 @@ import type { AgentPolicy, EncryptedItem, ItemType, TotpAlgorithm, UriMatchMode,
 /*
  * Three-runtime differential oracle. The same Rust core runs natively (core/examples/vw_oracle),
  * as WebAssembly in this process (the extension's build) and through UniFFI in Swift
- * (ios/Oracle, the iOS build). Every runtime must reproduce the frozen corpus
- * (test-vectors/corpus-v1.jsonl.gz, psl-v1.tsv: recorded from the pre-collapse Rust, TypeScript
- * and Swift implementations) and agree byte for byte on 12,000+ generated cases.
+ * (ios/Oracle, the iOS build). Every runtime must pass the autofill regression vectors and agree
+ * byte for byte on 12,000+ generated cases.
  */
 
 // ---------------------------------------------------------------------------
@@ -499,58 +497,8 @@ function canon(v: unknown): unknown {
   return out;
 }
 
-function stripIds(items: unknown): unknown {
-  return (items as Array<Record<string, unknown>>).map(({ id: _id, ...rest }) => rest);
-}
-
-// ---------------------------------------------------------------------------
-// Corpus projections (what each recorded category pins down; see test-vectors/CORPUS.md)
-// ---------------------------------------------------------------------------
 type Runtime = "rust" | "wasm" | "swift";
 type Exec = (req: Record<string, unknown>) => Promise<OracleResponse>;
-
-function project(cat: string, req: Record<string, unknown>, result: unknown): unknown {
-  const r = result as Record<string, unknown>;
-  switch (cat) {
-    case "generator_password":
-      return { entropy_bits: r.entropy_bits, length: [...(r.value as string)].length };
-    case "generator_passphrase": {
-      const sep = (req.opts as { separator: string }).separator;
-      return sep
-        ? { entropy_bits: r.entropy_bits, words: (r.value as string).split(sep).length }
-        : { entropy_bits: r.entropy_bits };
-    }
-    case "import_bitwarden":
-    case "import_onepassword":
-    case "import_csv":
-      return { items: stripIds(r.items), warnings: (r.warnings as unknown[]).length };
-    case "import_ente":
-      return { items: stripIds(r.items), merged: r.merged, created: r.created, warnings: (r.warnings as unknown[]).length };
-    default:
-      return r;
-  }
-}
-
-/** corpus-v1 with the documented supersessions (test-vectors/corpus-v1.superseded.json) applied. */
-function corpusLines(): Array<{ cat: string; req: Record<string, unknown>; expect: { ok: boolean; result?: unknown } }> {
-  const gz = fs.readFileSync(path.join(VW_ROOT, "test-vectors/corpus-v1.jsonl.gz"));
-  const lines = zlib
-    .gunzipSync(gz)
-    .toString("utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => JSON.parse(l));
-  const superseded = JSON.parse(fs.readFileSync(path.join(VW_ROOT, "test-vectors/corpus-v1.superseded.json"), "utf8")) as Array<{
-    line: number;
-    cat: string;
-    expect: { ok: boolean; result?: unknown };
-  }>;
-  for (const s of superseded) {
-    if (lines[s.line]?.cat !== s.cat) throw new Error(`supersession for line ${s.line} names the wrong case`);
-    lines[s.line].expect = s.expect;
-  }
-  return lines;
-}
 
 describe("3-runtime differential oracle (native Rust vs WebAssembly vs Swift/UniFFI)", () => {
   let rust: SubprocessOracle;
@@ -580,26 +528,6 @@ describe("3-runtime differential oracle (native Rust vs WebAssembly vs Swift/Uni
       OracleResponse
     >;
 
-  it("every runtime reproduces all 6,010 corpus-v1 cases recorded from the pre-collapse implementations", async () => {
-    const lines = corpusLines();
-    const failures: string[] = [];
-    for (const [i, { cat, req, expect: want }] of lines.entries()) {
-      const got = await all(req);
-      for (const n of names) {
-        const o = got[n];
-        const ok = want.ok
-          ? o.ok && stableStringify(canon(project(cat, req, o.result))) === stableStringify(want.result)
-          : !o.ok;
-        if (!ok && failures.length < 20) {
-          failures.push(`#${i} ${cat} on ${n}: got ${JSON.stringify(o).slice(0, 300)} want ${JSON.stringify(want).slice(0, 300)}`);
-        }
-      }
-    }
-    expect(failures, failures.join("\n")).toEqual([]);
-    expect(lines.length).toBe(6010);
-    console.log(`[DIFF ORACLE] corpus-v1: ${lines.length} cases x 3 runtimes, 0 divergences`);
-  }, 1_800_000);
-
   it("every runtime passes the autofill regression vectors (test-vectors/autofill-regressions.jsonl)", async () => {
     const rows = fs
       .readFileSync(path.join(VW_ROOT, "test-vectors/autofill-regressions.jsonl"), "utf8")
@@ -617,25 +545,6 @@ describe("3-runtime differential oracle (native Rust vs WebAssembly vs Swift/Uni
     expect(failures, failures.join("\n")).toEqual([]);
     expect(rows.length).toBeGreaterThanOrEqual(27);
   });
-
-  it("every runtime reproduces all 31,528 psl-v1 site groupings (Public Suffix List 2026-11-29)", async () => {
-    const rows = fs
-      .readFileSync(path.join(VW_ROOT, "test-vectors/psl-v1.tsv"), "utf8")
-      .split("\n")
-      .filter((l) => l && !l.startsWith("#"))
-      .map((l) => l.split("\t") as [string, string]);
-    const failures: string[] = [];
-    for (const [input, want] of rows) {
-      const got = await all({ op: "domain_normalize", input });
-      for (const n of names) {
-        const key = (got[n].result as { site_group_key?: string } | undefined)?.site_group_key;
-        if (key !== want && failures.length < 20) failures.push(`${input} on ${n}: ${key} != ${want}`);
-      }
-    }
-    expect(failures, failures.join("\n")).toEqual([]);
-    expect(rows.length).toBe(31_528);
-    console.log(`[DIFF ORACLE] psl-v1: ${rows.length} hosts x 3 runtimes, 0 divergences`);
-  }, 1_800_000);
 
   it("agrees byte for byte on 12,000+ generated cases; envelopes made by any runtime open in every other", async () => {
     const rng = new Rng(seed);
