@@ -528,16 +528,30 @@ describe("sync orderings", () => {
     expect(attDeletes).toEqual([]);
   });
 
-  it("S22: importing the same Bitwarden export twice adds the items again and leaves the first import's edited items alone", async () => {
+  it("S22: importing the same Bitwarden export again adds only what is not in the vault, and never overwrites", async () => {
     const env = setup(); const key = randomBytes(32);
     const store = await unlocked(key, env);
-    const json = JSON.stringify({ items: [{ id: "0b6e2f4c-1111-4111-8111-111111111111", type: 1, name: "GitHub", login: { username: "a", password: "from-bitwarden", uris: [{ uri: "https://github.com" }] } }] });
-    await store.saveItems(importBitwardenJson(json).items);
-    const first = store.getItems()[0]!;
+    const json = JSON.stringify({ items: [
+      { id: "0b6e2f4c-1111-4111-8111-111111111111", type: 1, name: "GitHub", login: { username: "a", password: "from-bitwarden", uris: [{ uri: "https://github.com" }] } },
+      { id: "0b6e2f4c-2222-4111-8111-111111111111", type: 1, name: "Bank", notes: "n", login: { username: "b", password: "pw", totp: "JBSWY3DPEHPK3PXP", uris: [{ uri: "https://bank.example" }] } },
+    ] });
+    // As the background imports: only new items, then save them.
+    const importOnce = async () => {
+      const { items, skipped } = store.newItemsOnly(importBitwardenJson(json).items);
+      await store.saveItems(items);
+      return { added: items.length, skipped };
+    };
+    expect(await importOnce()).toEqual({ added: 2, skipped: 0 });
+    const first = store.getItems().find((i) => i.title === "GitHub")!;
     expect(first.id).not.toBe("0b6e2f4c-1111-4111-8111-111111111111");
-    await store.saveItem({ ...first, password: "changed-in-flarepass" });
-    await store.saveItems(importBitwardenJson(json).items);
+    // The same export again, after the items went through the server and back: nothing added.
+    await store.sync();
+    expect(await importOnce()).toEqual({ added: 0, skipped: 2 });
     expect(store.getItems().length).toBe(2);
+    // An item changed since: the export's version comes back as a separate item; the edit stays.
+    await store.saveItem({ ...first, password: "changed-in-flarepass" });
+    expect(await importOnce()).toEqual({ added: 1, skipped: 1 });
+    expect(store.getItems().length).toBe(3);
     expect(store.getItemById(first.id)!.password).toBe("changed-in-flarepass");
   });
 

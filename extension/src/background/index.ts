@@ -1088,8 +1088,10 @@ async function handleMessage(
     case "IMPORT_BITWARDEN": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const report = importBitwardenJson(String(msg.json ?? ""));
-      await store.saveItems(report.items);
-      return { ok: true, imported: report.items.length, warnings: report.warnings };
+      // Importing an export again adds only what is not in the vault already.
+      const { items, skipped } = store.newItemsOnly(report.items);
+      await store.saveItems(items);
+      return { ok: true, imported: items.length, skipped, warnings: report.warnings };
     }
 
     case "IMPORT_CSV": {

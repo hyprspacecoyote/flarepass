@@ -20,6 +20,36 @@ pub struct ImportReport {
 
 pub use crate::model::js_trim;
 
+/// A digest of what an item holds, leaving out what an import always changes (id, created,
+/// updated and last-used times). Two items with the same digest are the same entry.
+fn content_digest(item: &VaultItem) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    // A copy with those fields blanked (it zeroizes on drop), serialized straight into the hash,
+    // so no other plaintext copy is made. Field order is fixed, so equal items hash equally.
+    let mut blanked = item.clone();
+    blanked.id = String::new();
+    blanked.created_at = String::new();
+    blanked.updated_at = String::new();
+    blanked.last_used_at = None;
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, &blanked).ok()?;
+    Some(hasher.finalize().into())
+}
+
+/// The imported items not already in the vault: an item identical to a live (not trashed) item
+/// of `existing`, or to an earlier item of the same import, is left out. Only the id and the
+/// created, updated and last-used times may differ; anything else (a changed password, note,
+/// folder, URL…) makes it a different item, which is imported. Returns the items to save and
+/// how many were left out.
+pub fn skip_items_already_in_vault<'a>(imported: Vec<VaultItem>, existing: impl IntoIterator<Item = &'a VaultItem>) -> (Vec<VaultItem>, usize) {
+    let mut seen: std::collections::HashSet<[u8; 32]> =
+        existing.into_iter().filter(|i| !i.is_trashed()).filter_map(content_digest).collect();
+    let total = imported.len();
+    let kept: Vec<VaultItem> = imported.into_iter().filter(|item| content_digest(item).is_none_or(|d| seen.insert(d))).collect();
+    let skipped = total - kept.len();
+    (kept, skipped)
+}
+
 /// A TOTP cell that is either an `otpauth://` URI or a bare base32 secret.
 pub(crate) fn loose_totp(raw: &str) -> Result<crate::model::TotpConfig> {
     if raw.starts_with("otpauth://") {
@@ -153,5 +183,44 @@ fn decrypt_backup_items(backup: &EncryptedBackup, keys: UnlockedKeys) -> Restore
         keys,
         items,
         failed_item_ids,
+    }
+}
+
+#[cfg(test)]
+mod import_dedupe_tests {
+    use super::skip_items_already_in_vault;
+    use crate::import_export::bitwarden::import_bitwarden_json;
+
+    const EXPORT: &str = r#"{"encrypted":false,"folders":[{"id":"f1","name":"Work"}],"items":[
+        {"type":1,"name":"GitHub","folderId":"f1","login":{"username":"me","password":"pw1","uris":[{"uri":"https://github.com"}]}},
+        {"type":1,"name":"GitHub","folderId":"f1","login":{"username":"me","password":"pw1","uris":[{"uri":"https://github.com"}]}},
+        {"type":1,"name":"Bank","login":{"username":"me","password":"pw2","uris":[{"uri":"https://bank.example"}]}}
+    ]}"#;
+
+    #[test]
+    fn a_second_import_of_the_same_export_adds_only_what_changed() {
+        let first = import_bitwarden_json(EXPORT, "2026-12-01T00:00:00Z").unwrap().items;
+        // The export repeats GitHub: imported once.
+        let (vault, skipped) = skip_items_already_in_vault(first, std::iter::empty());
+        assert_eq!((vault.len(), skipped), (2, 1));
+
+        // Imported again later (new ids and times): nothing is added.
+        let again = import_bitwarden_json(EXPORT, "2026-12-02T00:00:00Z").unwrap().items;
+        let (added, skipped) = skip_items_already_in_vault(again, &vault);
+        assert_eq!((added.len(), skipped), (0, 3));
+
+        // An item changed in the vault since: the export's older version is a different item.
+        let mut edited = vault.clone();
+        edited.iter_mut().find(|i| i.title == "Bank").unwrap().password = Some("new".into());
+        let again = import_bitwarden_json(EXPORT, "2026-12-02T00:00:00Z").unwrap().items;
+        let (added, _) = skip_items_already_in_vault(again, &edited);
+        assert_eq!(added.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Bank"]);
+
+        // An identical item in Trash does not count: the import brings it back.
+        let mut trashed = vault.clone();
+        trashed.iter_mut().find(|i| i.title == "Bank").unwrap().trashed_at = Some("2026-12-01T01:00:00Z".into());
+        let again = import_bitwarden_json(EXPORT, "2026-12-02T00:00:00Z").unwrap().items;
+        let (added, _) = skip_items_already_in_vault(again, &trashed);
+        assert_eq!(added.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Bank"]);
     }
 }

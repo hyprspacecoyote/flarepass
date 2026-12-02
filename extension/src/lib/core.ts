@@ -209,6 +209,11 @@ export class VaultSession {
     return this.op<{ noted: boolean }>({ op: "session_note_use", item_id: itemId, at }).noted;
   }
 
+  /** Imported items minus those already in the vault, and how many were left out (`skip_items_already_in_vault`). */
+  newItems(items: VaultItem[]) {
+    return this.op<{ items: VaultItem[]; skipped: number }>({ op: "session_new_items", items });
+  }
+
   /** `noteUse` for many (item id → time), as stored on the device; returns how many moved forward. */
   noteUses(uses: Record<string, string>) {
     return this.op<{ noted: number }>({ op: "session_note_uses", uses }).noted;

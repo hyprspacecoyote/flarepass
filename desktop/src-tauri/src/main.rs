@@ -1815,18 +1815,34 @@ async fn update_vault_totp(
     Ok(res.totp_required)
 }
 
+#[derive(Serialize)]
+struct ImportCounts {
+    imported: usize,
+    /// Left out: identical to an item already in the vault, or repeated in the export.
+    skipped: usize,
+}
+
 #[tauri::command]
-async fn import_bitwarden(state: State<'_, AppState>, json: String) -> Result<usize, String> {
-    let report = flarepass_core::import_export::bitwarden::import_bitwarden_json(&json, &Utc::now().to_rfc3339())
+async fn import_bitwarden(state: State<'_, AppState>, json: String) -> Result<ImportCounts, String> {
+    import_bitwarden_into(&state.0, &json).await
+}
+
+async fn import_bitwarden_into(rt: &SharedRuntime, json: &str) -> Result<ImportCounts, String> {
+    let report = flarepass_core::import_export::bitwarden::import_bitwarden_json(json, &Utc::now().to_rfc3339())
         .map_err(|e| e.to_string())?;
+    // Every imported item gets a fresh id, so nothing is overwritten; importing an export again
+    // adds only what is not in the vault already.
+    let (items, skipped) = rt.with_session(|_, _, sess| {
+        let existing = sess.all_items();
+        Ok(flarepass_core::import_export::skip_items_already_in_vault(report.items, &existing))
+    })?;
     let mut imported = 0usize;
-    // The core gives every imported item a fresh id, so a second import never overwrites the first.
-    for item in report.items {
-        if save_item(state.clone(), item).await.is_ok() {
+    for item in items {
+        if save_or_queue(rt, item.id.clone(), Some(item)).await.is_ok() {
             imported += 1;
         }
     }
-    Ok(imported)
+    Ok(ImportCounts { imported, skipped })
 }
 
 #[tauri::command]
@@ -2490,5 +2506,27 @@ mod tests {
         // An unknown item records nothing.
         mark_item_used(&rt, "11111111-1111-4111-8111-111111111111").unwrap();
         assert_eq!(rt.with_session(|c, _, _| Ok(item_uses::load(c).len())).unwrap(), 1);
+    }
+
+    #[test]
+    fn importing_the_same_bitwarden_export_again_adds_only_what_is_not_in_the_vault() {
+        // Offline (port 1): imported items are queued and shown like any save.
+        let rt = test_runtime(1, |_, _| {});
+        let json = r#"{"items":[
+            {"type":1,"name":"GitHub","login":{"username":"a","password":"pw","uris":[{"uri":"https://github.com"}]}},
+            {"type":1,"name":"Bank","notes":"n","login":{"username":"b","password":"pw2","uris":[{"uri":"https://bank.example"}]}}
+        ]}"#;
+        let counts = |c: ImportCounts| (c.imported, c.skipped);
+        assert_eq!(counts(tauri::async_runtime::block_on(import_bitwarden_into(&rt, json)).unwrap()), (2, 0));
+        assert_eq!(counts(tauri::async_runtime::block_on(import_bitwarden_into(&rt, json)).unwrap()), (0, 2));
+        // Changed since: the export's version is added as its own item, the edit is kept.
+        let mut github = rt.with_session(|_, _, s| Ok(s.all_items().into_iter().find(|i| i.title == "GitHub").unwrap())).unwrap();
+        github.password = Some("changed".into());
+        let id = github.id.clone();
+        tauri::async_runtime::block_on(save_or_queue(&rt, id.clone(), Some(github))).unwrap();
+        assert_eq!(counts(tauri::async_runtime::block_on(import_bitwarden_into(&rt, json)).unwrap()), (1, 1));
+        let items = rt.with_session(|_, _, s| Ok(s.all_items())).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items.iter().find(|i| i.id == id).unwrap().password.as_deref(), Some("changed"));
     }
 }

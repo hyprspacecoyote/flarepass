@@ -337,12 +337,15 @@ fn main() -> Result<()> {
             let report = import_bitwarden_json(&json, &now)?;
             let client = WorkerClient::new(store.server_url()?, Some(token));
             let state = store.load_decrypted_state(&keys)?;
-            for item in &report.items {
+            // Importing an export again adds only what is not in the vault already.
+            let (items, skipped) = flarepass_core::import_export::skip_items_already_in_vault(report.items, state.items.values());
+            for item in &items {
                 push_item(&store, &client, &keys, &state, item, &now)?;
             }
             println!(
-                "Imported {} items ({} warnings)",
-                report.items.len(),
+                "Imported {} items, {} already in the vault ({} warnings)",
+                items.len(),
+                skipped,
                 report.warnings.len()
             );
         }

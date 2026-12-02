@@ -740,7 +740,11 @@ async function openSettingsModal() {
     return h("label", { class: "btn-secondary file-btn" }, label, input);
   };
   const importGrid = h("div", { class: "grid-2" },
-    fileBtn("Bitwarden", ".json", async (f) => { const n = await invoke<number>("import_bitwarden", { json: await f.text() }); toast(`Imported ${n} items`); await refresh(); }),
+    fileBtn("Bitwarden", ".json", async (f) => {
+      const r = await invoke<{ imported: number; skipped: number }>("import_bitwarden", { json: await f.text() });
+      toast(r.skipped > 0 ? `Imported ${r.imported} items; ${r.skipped} were already in the vault` : `Imported ${r.imported} items`);
+      await refresh();
+    }),
     fileBtn("Ente Auth", ".txt", async (f) => { toast(await invoke<string>("import_ente", { text: await f.text() })); await refresh(); }),
   );
   const backupBtn = btn("Download encrypted backup", "btn-secondary wide", async () => {

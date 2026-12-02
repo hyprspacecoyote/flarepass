@@ -135,6 +135,8 @@ enum Request {
     SessionStage { item_id: String, item: Option<VaultItem> },
     SessionUnstage { item_id: String },
     SessionNoteUse { item_id: String, at: String },
+    /// Imported items minus those already in the vault (`skip_items_already_in_vault`).
+    SessionNewItems { items: Vec<VaultItem> },
     /// Uses recorded on the device, handed over after unlock: item id → time.
     SessionNoteUses { uses: std::collections::HashMap<String, String> },
     SessionSealPending { item_id: String, payload: String },
@@ -284,6 +286,10 @@ fn handle(req: Request, session: Option<u64>) -> R {
         Request::SessionStage { item_id, item } => with_session(session, |s| Ok(json!({ "changes": s.stage(&item_id, item) }))),
         Request::SessionUnstage { item_id } => with_session(session, |s| Ok(json!({ "changes": s.unstage(&item_id) }))),
         Request::SessionNoteUse { item_id, at } => with_session(session, |s| Ok(json!({ "noted": s.note_use(&item_id, &at) }))),
+        Request::SessionNewItems { items } => with_session(session, |s| {
+            let (items, skipped) = crate::import_export::skip_items_already_in_vault(items, s.items());
+            Ok(json!({ "items": items, "skipped": skipped }))
+        }),
         Request::SessionNoteUses { uses } => with_session(session, |s| {
             let noted = uses.iter().filter(|(id, at)| s.note_use(id, at)).count();
             Ok(json!({ "noted": noted }))

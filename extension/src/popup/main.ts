@@ -648,7 +648,8 @@ function bindImport(id: string, type: string, field: string, label: string, fmt:
     setStatus(r.ok ? fmt(r) : String(r.error || "Failed"));
   };
 }
-bindImport("file-bitwarden", "IMPORT_BITWARDEN", "json", "Bitwarden", (r) => `Imported ${r.imported} items.`);
+bindImport("file-bitwarden", "IMPORT_BITWARDEN", "json", "Bitwarden", (r) =>
+  Number(r.skipped) > 0 ? `Imported ${r.imported} items; ${r.skipped} were already in the vault.` : `Imported ${r.imported} items.`);
 bindImport("file-1pux", "IMPORT_ONEPASSWORD", "json", "1Password", (r) => `Imported ${r.imported} items.`);
 bindImport("file-csv", "IMPORT_CSV", "text", "CSV", (r) => `Imported ${r.imported} items.`);
 bindImport("file-ente", "IMPORT_ENTE", "text", "Ente Auth", (r) => `Merged ${r.merged}, created ${r.created}.`);

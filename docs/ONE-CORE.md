@@ -64,6 +64,11 @@ byte for byte on 12,000+ generated cases) and the autofill regression vectors.
   (`VaultSession::note_use`). They are never written into an item, so they are not synced:
   the server does not learn when an item is used, and a use never conflicts with an edit or a
   delete made on another device. A `last_used_at` already in an item still counts.
+- A Bitwarden import gives every item a new id, so it never overwrites anything, and leaves out
+  items identical to a live item already in the vault or repeated in the export
+  (`import_export::skip_items_already_in_vault`; only the id and times may differ). An item
+  changed in the vault since the export was made is a different item, so the export's version
+  is added next to it.
 - Titles sort without their accents (`model::title_sort_key`), so "Écoute" sorts with the E's.
 
 ## Building

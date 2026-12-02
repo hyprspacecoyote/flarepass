@@ -1026,6 +1026,14 @@ export class ExtensionVaultStore {
     }
   }
 
+  /**
+   * The imported items that are not in the vault yet: one identical to a live item (only id and
+   * times may differ), or to an earlier one of the same import, is left out.
+   */
+  newItemsOnly(items: VaultItem[]): { items: VaultItem[]; skipped: number } {
+    return this.session.newItems(items);
+  }
+
   /** Saves many new items (imports) a few at a time, so a large vault doesn't take one round trip per item. */
   async saveItems(items: VaultItem[], concurrency = 8): Promise<void> {
     let next = 0;
