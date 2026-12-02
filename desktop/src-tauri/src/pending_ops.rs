@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use flarepass_core::{
     UnlockedKeys, VaultItem,
-    sync::{Landed, LocalVaultState, PendingOp, Push, PutItemRequest, SyncEngine},
+    sync::{Landed, LandedCopy, LocalVaultState, PendingOp, Push, PutItemRequest, SyncEngine},
 };
 use zeroize::Zeroizing;
 
@@ -259,7 +259,120 @@ pub fn landed(item_id: &str, predecessor: &QueuedOp, plan: &FlushPlan) -> Landed
                 QueuedOp::Upsert { item, .. } => Some(item.clone()),
                 QueuedOp::Delete { .. } => None,
             },
+            copies: plan
+                .pushes
+                .iter()
+                .filter(|(id, req, _)| id != item_id && !req.deleted)
+                .map(|(id, req, _)| LandedCopy { id: id.clone(), revision: req.item_revision })
+                .collect(),
         },
+    }
+}
+
+/// The queued op for `item_id` as stored (to push it), if any.
+pub fn row_for(conn: &Connection, item_id: &str) -> Option<PendingRow> {
+    conn.query_row(
+        "SELECT op_id, nonce_b64, ciphertext_b64 FROM pending_ops WHERE item_id = ?1",
+        params![item_id],
+        |r| Ok(PendingRow { item_id: item_id.to_string(), op_id: r.get(0)?, nonce_b64: r.get(1)?, ciphertext_b64: r.get(2)? }),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// Queues deletes of the conflict copies `landed` made when the op now queued for `item_id`
+/// deletes it (`SyncEngine::copies_to_delete`); a copy with an op of its own keeps it. Returns
+/// the copies' ids.
+pub fn queue_copy_deletes(conn: &Connection, keys: &UnlockedKeys, item_id: &str, landed: &Landed) -> Result<Vec<String>, String> {
+    let Some(QueuedOp::Delete { deleted_at, .. }) = queued_op(conn, keys, item_id) else { return Ok(Vec::new()) };
+    let mut queued = Vec::new();
+    for copy in SyncEngine::copies_to_delete(landed, true) {
+        if has(conn, &copy.id) {
+            continue;
+        }
+        let op = QueuedOp::Delete { base_revision: copy.revision, item_id: copy.id.clone(), deleted_at: deleted_at.clone() };
+        enqueue(conn, keys, &copy.id, &op)?;
+        queued.push(copy.id.clone());
+    }
+    Ok(queued)
+}
+
+// Landing records: what a queued op's flush wrote, sealed, recorded before its writes go out and
+// confirmed once the server accepted all of them (that step needs no key, so it happens even if
+// the vault locked meanwhile). A confirmed record settles the op on the next flush when locking
+// prevented settling it then.
+
+fn landings_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pending_landed (
+           item_id TEXT PRIMARY KEY, op_id TEXT NOT NULL, record_id TEXT NOT NULL,
+           nonce_b64 TEXT NOT NULL, ciphertext_b64 TEXT NOT NULL, confirmed INTEGER NOT NULL
+         );",
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Records that queued op `op_id` lands as `landed` (not yet confirmed); returns the record's id.
+pub fn record_landing(conn: &Connection, keys: &UnlockedKeys, item_id: &str, op_id: &str, landed: &Landed) -> Result<String, String> {
+    landings_table(conn)?;
+    let record_id = uuid::Uuid::new_v4().to_string();
+    let pt = Zeroizing::new(serde_json::to_vec(landed).map_err(|e| e.to_string())?);
+    // Bound to its own random id (as a queued op is to its op id), and a record never parses as a
+    // queued op or the reverse.
+    let (nonce_b64, ciphertext_b64) = keys.encrypt_attachment(&record_id, item_id, &pt).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO pending_landed (item_id, op_id, record_id, nonce_b64, ciphertext_b64, confirmed)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0)
+         ON CONFLICT(item_id) DO UPDATE SET op_id=excluded.op_id, record_id=excluded.record_id,
+           nonce_b64=excluded.nonce_b64, ciphertext_b64=excluded.ciphertext_b64, confirmed=0",
+        params![item_id, op_id, record_id, nonce_b64, ciphertext_b64],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(record_id)
+}
+
+/// Marks record `record_id` accepted by the server. Needs no key: works while locked.
+pub fn confirm_landing(conn: &Connection, item_id: &str, record_id: &str) {
+    let _ = conn.execute(
+        "UPDATE pending_landed SET confirmed = 1 WHERE item_id = ?1 AND record_id = ?2",
+        params![item_id, record_id],
+    );
+}
+
+/// The confirmed landing recorded for `item_id` (the op id and what it landed as), if any.
+/// An unreadable record is dropped.
+pub fn confirmed_landing(conn: &Connection, keys: &UnlockedKeys, item_id: &str) -> Option<(String, Landed)> {
+    landings_table(conn).ok()?;
+    let (op_id, record_id, nonce_b64, ciphertext_b64): (String, String, String, String) = conn
+        .query_row(
+            "SELECT op_id, record_id, nonce_b64, ciphertext_b64 FROM pending_landed WHERE item_id = ?1 AND confirmed = 1",
+            params![item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()??;
+    let landed = keys
+        .decrypt_attachment(&record_id, item_id, &nonce_b64, &ciphertext_b64)
+        .ok()
+        .and_then(|pt| serde_json::from_slice::<Landed>(&pt).ok());
+    if landed.is_none() {
+        drop_landing(conn, item_id, &op_id);
+    }
+    Some((op_id, landed?))
+}
+
+/// Removes the record of op `op_id` for `item_id`, once it is settled.
+pub fn drop_landing(conn: &Connection, item_id: &str, op_id: &str) {
+    if landings_table(conn).is_ok() {
+        let _ = conn.execute("DELETE FROM pending_landed WHERE item_id = ?1 AND op_id = ?2", params![item_id, op_id]);
+    }
+}
+
+/// Drops records of items with nothing queued (their op was settled or removed).
+pub fn prune_landings(conn: &Connection) {
+    if landings_table(conn).is_ok() {
+        let _ = conn.execute("DELETE FROM pending_landed WHERE item_id NOT IN (SELECT item_id FROM pending_ops)", []);
     }
 }
 
@@ -376,7 +489,7 @@ mod tests {
         let merged = plan.pushes[0].2.clone().unwrap();
         assert_eq!((merged.title.as_str(), merged.notes.as_deref()), ("Renamed on phone", Some("first")));
         let landed = landed(&base.id, &op, &plan);
-        assert_eq!(landed, Landed::Resolved { predecessor: Some(first.clone()) });
+        assert_eq!(landed, Landed::Resolved { predecessor: Some(first.clone()), copies: Vec::new() });
 
         // While the merge was pushed, the user edited what they saw (the first edit) again.
         let mut second = first.clone();

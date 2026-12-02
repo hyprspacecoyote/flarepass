@@ -20,7 +20,8 @@ function setup() {
     remove: async (k: string | string[]) => { for (const x of Array.isArray(k) ? k : [k]) delete s[x]; },
   });
   (globalThis as unknown as { chrome: unknown }).chrome = { storage: { local: area(local), session: area(session) } };
-  const server = { seq: 0, rows: new Map<string, { enc: EncryptedItem; seq: number }>(), offline: false, putFails: false, puts: [] as string[], beforePut: null as null | ((id: string) => void) };
+  const server = { seq: 0, rows: new Map<string, { enc: EncryptedItem; seq: number }>(), offline: false, putFails: false, puts: [] as string[], held: [] as string[], beforePut: null as null | ((id: string) => void) };
+  (globalThis as unknown as { __server: unknown }).__server = server;
   (globalThis as unknown as { fetch: unknown }).fetch = async (url: string, init: { method?: string; body: string }) => {
     if (server.offline) throw new TypeError("Failed to fetch");
     const u = new URL(url);
@@ -59,6 +60,55 @@ async function unlocked(key: Uint8Array, env: ReturnType<typeof setup>) {
 }
 const pull = (env: ReturnType<typeof setup>, since: number) => ({ latest_sync_seq: env.server.seq, items: [...env.server.rows.values()].filter((r) => r.seq > since).map((r) => r.enc) });
 const serverItem = (key: Uint8Array, env: ReturnType<typeof setup>, id: string) => dec(key, env.server.rows.get(id)!.enc) as { item: VaultItem };
+
+/** Waits (a few event-loop turns at a time) until `cond` holds. */
+async function until(cond: () => boolean | Promise<boolean>) {
+  for (let i = 0; i < 500; i++) {
+    if (await cond()) return;
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  throw new Error("condition never held");
+}
+
+/**
+ * Holds the first PUT matching `which` (an id or a predicate) until `release()`: it reaches the
+ * server only then. Held ids are listed in `server.held`.
+ */
+function holdFirstPut(which: string | ((id: string) => boolean)) {
+  const server = (globalThis as unknown as { __server: { held: string[] } }).__server;
+  const inner = (globalThis as unknown as { fetch: (u: string, i: unknown) => Promise<unknown> }).fetch;
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  let held = false;
+  (globalThis as unknown as { fetch: unknown }).fetch = async (url: string, init: { method?: string }) => {
+    const u = new URL(url);
+    const id = decodeURIComponent(u.pathname.slice(11));
+    if (!held && init?.method === "PUT" && u.pathname.startsWith("/api/items/") && (typeof which === "string" ? id === which : which(id))) {
+      held = true;
+      server.held.push(id);
+      await gate;
+    }
+    return inner(url, init);
+  };
+  return { release };
+}
+
+/** Whether the queue entry for `id` is no longer the one first seen (a later edit replaced it). */
+const firstSeen = new Map<string, string>();
+async function queueEntryChanged(env: ReturnType<typeof setup>, id: string): Promise<boolean> {
+  const entry = (env.local["vw_pending_ops_v1"] as { itemId: string; nonce_b64: string }[] | undefined)?.find((e) => e.itemId === id);
+  if (!entry) return false;
+  if (!firstSeen.has(id)) firstSeen.set(id, entry.nonce_b64);
+  return firstSeen.get(id) !== entry.nonce_b64;
+}
+
+/** Unlocks again on the same storage (a new store, as after a service worker restart). */
+async function unlockAgain(key: Uint8Array, env: ReturnType<typeof setup>) {
+  env.session["vw_session_keys_v1"] = { vaultKeyB64: bytesToBase64(key), token: "tok", unlockedAt: Date.now() };
+  const store = new ExtensionVaultStore();
+  await store.hydrate();
+  return store;
+}
 
 describe("sync orderings", () => {
   it("S1: queued edit + pull (unlock with sync, no flush) then a save of the same item (it joins the queue and flushes): the phone's rename survives", async () => {
@@ -489,6 +539,99 @@ describe("sync orderings", () => {
     await store.saveItems(importBitwardenJson(json).items);
     expect(store.getItems().length).toBe(2);
     expect(store.getItemById(first.id)!.password).toBe("changed-in-flarepass");
+  });
+
+  it("S23: a lock after a queued edit landed but before it was settled keeps the revert queued behind it", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "c2300000-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(id)!, password: "p2" });
+    env.server.offline = false;
+    const { release } = holdFirstPut(id);
+    // While the edit's PUT is in flight the user changes the password back; once that edit is
+    // queued behind it, the server accepts the PUT, and the vault locks before it is settled.
+    let revert: Promise<unknown> | null = null;
+    let lockedAt: Promise<unknown> | null = null;
+    env.hooks.onLocalSet = (batch) => {
+      const landings = batch["vw_pending_landed_v1"] as Record<string, { confirmed: boolean }> | undefined;
+      if (revert && !lockedAt && landings?.[id]?.confirmed) lockedAt = store.lock(false);
+    };
+    const flushing = store.sync().catch(() => 0);
+    await until(() => env.server.held.length === 1);
+    revert = store.saveItem({ ...store.getItemById(id)!, password: "p1" }).catch(() => null);
+    await until(async () => (await queueEntryChanged(env, id)));
+    release();
+    await flushing; await revert; await lockedAt;
+    env.hooks.onLocalSet = null;
+    expect(store.isUnlocked()).toBe(false);
+    expect(serverItem(key, env, id).item.password).toBe("p2");
+    // Nothing readable was written for the record.
+    expect(JSON.stringify(env.local["vw_pending_landed_v1"])).not.toContain("p2");
+
+    const again = await unlockAgain(key, env);
+    await again.sync();
+    expect(serverItem(key, env, id).item.password).toBe("p1");
+    expect(await again.getPendingCount()).toBe(0);
+    expect(env.local["vw_pending_landed_v1"]).toEqual({});
+  });
+
+  it("S24: deleting an item while its offline edit is being saved as a conflict copy deletes the copy too", async () => {
+    const env = setup(); const key = randomBytes(32); const id = "c2400000-1111-4111-8111-111111111111";
+    env.server.seq = 1; env.server.rows.set(id, { enc: enc(key, base(id, "p1"), 1, "t"), seq: 1 });
+    const store = await unlocked(key, env);
+    env.server.offline = true;
+    await store.saveItem({ ...store.getItemById(id)!, notes: "mine" });
+    env.server.offline = false;
+    // The phone deletes the item; this device has not pulled that.
+    env.server.seq++; env.server.rows.set(id, { enc: tomb(key, id, 2, "t2"), seq: env.server.seq });
+    // The flush saves the edit as a conflict copy; while that PUT is in flight, the user deletes the item.
+    const { release } = holdFirstPut((pid) => pid !== id);
+    const flushing = store.sync().catch(() => 0);
+    await until(() => env.server.held.length === 1);
+    const copyId = env.server.held[0]!;
+    const deleting = store.deleteItem(id).catch(() => null);
+    await until(async () => (await queueEntryChanged(env, id)));
+    release();
+    await flushing; await deleting;
+    await store.sync();
+    expect(env.server.rows.get(copyId)!.enc.deleted).toBe(true);
+    expect(store.getItems()).toEqual([]);
+    expect(await store.getPendingCount()).toBe(0);
+  });
+
+  it("S25: a use ranks the item first, stays in this browser, and never reaches the server or the item", async () => {
+    const env = setup(); const key = randomBytes(32);
+    const a = "c2500000-1111-4111-8111-111111111111", b = "c2500000-2222-4111-8111-111111111111";
+    env.server.seq = 2;
+    env.server.rows.set(a, { enc: enc(key, { ...base(a, "pa"), title: "Alpha" }, 1, "t"), seq: 1 });
+    env.server.rows.set(b, { enc: enc(key, { ...base(b, "pb"), title: "Beta" }, 1, "t"), seq: 2 });
+    const store = await unlocked(key, env);
+    expect(store.matchForUrl("https://github.com/").map((i) => i.title)).toEqual(["Alpha", "Beta"]);
+    const version = store.version;
+    await store.markUsed(b);
+    expect(store.version).toBeGreaterThan(version);
+    expect(store.matchForUrl("https://github.com/").map((i) => i.title)).toEqual(["Beta", "Alpha"]);
+    expect(store.search("").map((i) => i.title)).toEqual(["Beta", "Alpha"]);
+    // Nothing was sent, queued or written into the item.
+    expect(env.server.puts).toEqual([]);
+    expect(await store.getPendingCount()).toBe(0);
+    expect(store.getItemById(b)!.last_used_at).toBeUndefined();
+    // The phone deletes the used item: no conflict copy, nothing comes back.
+    env.server.seq++; env.server.rows.set(b, { enc: tomb(key, b, 2, "t2"), seq: env.server.seq });
+    await store.sync();
+    expect(store.getItems().map((i) => i.title)).toEqual(["Alpha"]);
+    // Kept for the next unlock; unknown items and a locked vault record nothing.
+    await store.markUsed(a);
+    await store.markUsed("c2500000-9999-4111-8111-111111111111");
+    expect(Object.keys(env.local["vw_item_uses_v1"] as object).sort()).toEqual([a, b].sort());
+    await store.lock(false);
+    await store.markUsed(a);
+    const again = await unlockAgain(key, env);
+    env.server.seq++; env.server.rows.set("c2500000-3333-4111-8111-111111111111", { enc: enc(key, { ...base("c2500000-3333-4111-8111-111111111111", "pc"), title: "Gamma" }, 1, "t"), seq: env.server.seq });
+    await again.sync();
+    expect(again.matchForUrl("https://github.com/").map((i) => i.title)).toEqual(["Alpha", "Gamma"]);
+    expect(env.server.puts).toEqual([]);
   });
 
   it("S7: legacy queued delete (no baseRevision) of an item nobody else touched", async () => {

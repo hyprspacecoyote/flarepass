@@ -143,6 +143,13 @@ public final class UnlockedVault {
         for item in changes.upserted { items[item.id] = item }
     }
 
+    /// Hands the session the uses recorded on this device (item id → ISO 8601 time) for ranking:
+    /// each item ranks by the later of that and its own `last_used_at`. Never part of an item and
+    /// never sent.
+    public func noteUses(_ uses: [String: String]) {
+        let _: [String: Int]? = try? call("session_note_uses", ["uses": uses])
+    }
+
     /// Validates and applies a server pull all-or-nothing (no rollback, no resurrected tombstones).
     public func applyPull(_ pull: SyncPullResponse) throws {
         struct R: Decodable { let changes: Changes }

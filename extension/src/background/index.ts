@@ -34,7 +34,7 @@ const LAST_CLIPBOARD_KEY = "vw_last_clipboard_secret";
 
 const store = new ExtensionVaultStore();
 let readyPromise: Promise<void> | null = null;
-const tabCycleIndex = new Map<number, { url: string; index: number }>();
+const tabCycleIndex = new Map<number, { url: string; index: number; order: string[] }>();
 
 function ensureReady(): Promise<void> {
   if (!readyPromise) {
@@ -401,10 +401,17 @@ chrome.commands?.onCommand.addListener(async (command) => {
   const matches = store.matchForUrl(tab.url, settings.never_fill_domains);
   if (matches.length === 0) return;
 
+  // Pressing again cycles in the order the first press saw: each fill records a use, which
+  // reorders the matches.
   const prev = tabCycleIndex.get(tab.id);
-  const idx = prev && prev.url === tab.url ? (prev.index + 1) % matches.length : 0;
-  tabCycleIndex.set(tab.id, { url: tab.url, index: idx });
-  await fillItemIntoTab(tab.id, tab.url, matches[idx]!).catch(() => {});
+  const ids = matches.map((m) => m.id);
+  const same = prev && prev.url === tab.url && prev.order.length === ids.length && prev.order.every((id) => ids.includes(id));
+  const order = same ? prev.order : ids;
+  const idx = same ? (prev.index + 1) % order.length : 0;
+  tabCycleIndex.set(tab.id, { url: tab.url, index: idx, order });
+  const item = matches.find((m) => m.id === order[idx])!;
+  const res = await fillItemIntoTab(tab.id, tab.url, item).catch(() => null);
+  if (res?.filled) void store.markUsed(item.id);
 });
 
 // Background delta sync + trash auto-purge every 5 minutes, plus clipboard clear alarm.
@@ -505,6 +512,7 @@ async function authorizeAndFillItem(
   }
   const forced = opts.fromPopup && opts.forceDomainMismatch ? USER_FORCED_FILL : undefined;
   const res = await fillItemIntoTab(tabId, tabUrl, item, opts.frameId ?? 0, confirmedFullForm, forced);
+  if (res.filled) void store.markUsed(item.id);
   return { ok: true, ...res };
 }
 
@@ -941,6 +949,8 @@ async function handleMessage(
           remaining_seconds: t.remaining_seconds,
         };
       }
+      // The popup asks for the secret only to copy the password.
+      void store.markUsed(item.id);
       return {
         ok: true,
         username: item.username,
@@ -977,6 +987,7 @@ async function handleMessage(
       const settings = await loadSettings();
       const t = totpNow(item.totp, settings.totp_rollover_seconds);
       const totp = { code: t.code, next_code: t.next_code, remaining_seconds: t.remaining_seconds, period: t.period };
+      void store.markUsed(item.id); // asked for only to copy the code
       return { ok: true, totp, effective_code: t.effective_code, rolled_over: t.rolled_over };
     }
 
@@ -1339,6 +1350,7 @@ async function handlePasskeyMessage(
       challengeB64Url: String(msg.challengeB64Url ?? ""),
       userVerified: false,
     });
+    void store.markUsed(picked.item.id);
     return { ok: true, fallback: false, response: assertion };
   }
 
@@ -1369,6 +1381,7 @@ async function handlePasskeyMessage(
     challengeB64Url: String(msg.challengeB64Url ?? ""),
     userVerified: false,
   });
+  void store.markUsed(chosen.item.id);
 
   return { ok: true, fallback: false, response: assertion };
 }

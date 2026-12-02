@@ -235,3 +235,68 @@ fn merge_keeps_a_changed_field_from_the_older_side_and_duplicate_labels() {
     let fields: Vec<(&str, &str)> = merged.custom_fields.iter().map(|c| (c.label.as_str(), c.value.as_str())).collect();
     assert_eq!(fields, [("Recovery", "NEW-SERVER-SECRET"), ("Q", "a1"), ("Q", "a2")]);
 }
+
+#[test]
+fn titles_sort_without_their_accents() {
+    let mut s = VaultSession::new(KEY);
+    let titles = ["Zoom", "Écoute", "eBay", "Ångström", "apple", "Ébène"];
+    let items: Vec<_> = titles
+        .iter()
+        .enumerate()
+        .map(|(n, t)| {
+            let mut it = item(&id(n as u8 + 1), "example.com");
+            it.title = (*t).to_string();
+            keys().encrypt_item(&it, 1, "t1").unwrap()
+        })
+        .collect();
+    s.apply_pull(&SyncPullResponse { latest_sync_seq: 1, items }).unwrap();
+    let order: Vec<&str> = s.search("", false).iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(order, ["Ångström", "apple", "eBay", "Ébène", "Écoute", "Zoom"]);
+}
+
+#[test]
+fn a_use_on_this_device_ranks_the_item_first_without_changing_it() {
+    let mut s = VaultSession::new(KEY);
+    let mut a = item(&id(1), "github.com");
+    a.title = "Alpha".into();
+    let mut b = item(&id(2), "github.com");
+    b.title = "Beta".into();
+    // An older vault may still carry a synced last_used_at; it keeps counting.
+    b.last_used_at = Some("2026-12-02T09:00:00.000Z".into());
+    s.apply_pull(&SyncPullResponse {
+        latest_sync_seq: 1,
+        items: vec![keys().encrypt_item(&a, 1, "t1").unwrap(), keys().encrypt_item(&b, 1, "t1").unwrap()],
+    })
+    .unwrap();
+    let matched = |s: &VaultSession| s.match_url("https://github.com/", NONE).iter().map(|i| i.title.clone()).collect::<Vec<_>>();
+    let listed = |s: &VaultSession| s.search("", false).iter().map(|i| i.title.clone()).collect::<Vec<_>>();
+    assert_eq!(matched(&s), ["Beta", "Alpha"]);
+
+    // Any timestamp format; the later use wins.
+    assert!(s.note_use(&a.id, "2026-12-02T11:00:00.5+01:00"));
+    assert_eq!(matched(&s), ["Alpha", "Beta"]);
+    assert_eq!(listed(&s), ["Alpha", "Beta"]);
+    // An older use never moves the time back; unknown ids and bad times are ignored.
+    assert!(!s.note_use(&a.id, "2026-12-01T10:00:00Z"));
+    assert!(!s.note_use(&id(9), "2026-12-02T12:00:00Z"));
+    assert!(!s.note_use(&a.id, "yesterday"));
+
+    // Never part of the item: nothing to save or sync, and a pull keeps the ranking.
+    assert!(s.get(&a.id).unwrap().last_used_at.is_none());
+    assert!(s.server_item(&a.id).unwrap().last_used_at.is_none());
+    let mut renamed = a.clone();
+    renamed.title = "Alpha (renamed)".into();
+    s.apply_pull(&SyncPullResponse { latest_sync_seq: 2, items: vec![keys().encrypt_item(&renamed, 2, "t2").unwrap()] }).unwrap();
+    assert_eq!(matched(&s), ["Alpha (renamed)", "Beta"]);
+
+    // Through the bridge, as the extension and iOS call it.
+    let open: Value = serde_json::from_str(&call(&json!({ "op": "session_open", "vault_key_b64": base64(KEY) }).to_string())).unwrap();
+    let handle = open["result"]["handle"].clone();
+    let enc = keys().encrypt_item(&a, 1, "t1").unwrap();
+    call(&json!({ "op": "session_load", "handle": handle, "entries": [enc], "last_sync_seq": 1 }).to_string());
+    let r: Value = serde_json::from_str(&call(&json!({ "op": "session_note_use", "handle": handle, "item_id": a.id, "at": "2026-12-02T10:00:00Z" }).to_string())).unwrap();
+    assert_eq!(r["result"]["noted"], true);
+    let r: Value = serde_json::from_str(&call(&json!({ "op": "session_note_uses", "handle": handle, "uses": { a.id.clone(): "2026-12-02T11:00:00Z", id(9): "2026-12-02T11:00:00Z" } }).to_string())).unwrap();
+    assert_eq!(r["result"]["noted"], 1);
+    call(&json!({ "op": "session_close", "handle": handle }).to_string());
+}

@@ -134,6 +134,9 @@ enum Request {
     SessionCommit { encrypted: EncryptedItem, item: Option<VaultItem> },
     SessionStage { item_id: String, item: Option<VaultItem> },
     SessionUnstage { item_id: String },
+    SessionNoteUse { item_id: String, at: String },
+    /// Uses recorded on the device, handed over after unlock: item id → time.
+    SessionNoteUses { uses: std::collections::HashMap<String, String> },
     SessionSealPending { item_id: String, payload: String },
     SessionOpenPending { item_id: String, nonce_b64: String, ciphertext_b64: String },
     SessionEncryptAttachment { att_id: String, item_id: String, plaintext_b64: String },
@@ -171,6 +174,7 @@ enum Request {
         base_revision: Option<u64>,
         base: Option<VaultItem>,
     },
+    CopiesToDelete { landed: crate::sync::Landed, queued_is_delete: bool },
 }
 
 #[derive(Serialize)]
@@ -279,6 +283,11 @@ fn handle(req: Request, session: Option<u64>) -> R {
         }
         Request::SessionStage { item_id, item } => with_session(session, |s| Ok(json!({ "changes": s.stage(&item_id, item) }))),
         Request::SessionUnstage { item_id } => with_session(session, |s| Ok(json!({ "changes": s.unstage(&item_id) }))),
+        Request::SessionNoteUse { item_id, at } => with_session(session, |s| Ok(json!({ "noted": s.note_use(&item_id, &at) }))),
+        Request::SessionNoteUses { uses } => with_session(session, |s| {
+            let noted = uses.iter().filter(|(id, at)| s.note_use(id, at)).count();
+            Ok(json!({ "noted": noted }))
+        }),
         Request::SessionSealPending { item_id, payload } => with_session(session, |s| {
             let (nonce_b64, ciphertext_b64) = s.seal_pending(&item_id, payload.as_bytes()).map_err(err)?;
             Ok(json!({ "nonce_b64": nonce_b64, "ciphertext_b64": ciphertext_b64 }))
@@ -318,6 +327,9 @@ fn handle(req: Request, session: Option<u64>) -> R {
         Request::RebaseQueued { landed, base_revision, base } => {
             let (base_revision, base) = crate::sync::SyncEngine::rebase_queued(landed, base_revision, base);
             Ok(json!({ "base_revision": base_revision, "base": base }))
+        }
+        Request::CopiesToDelete { landed, queued_is_delete } => {
+            Ok(json!({ "copies": crate::sync::SyncEngine::copies_to_delete(&landed, queued_is_delete) }))
         }
         Request::SessionHealth {} => with_session(session, |s| {
             let logins: Vec<VaultItem> = s.items().cloned().collect();

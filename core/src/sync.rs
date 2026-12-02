@@ -227,7 +227,7 @@ fn merge_keyed<T: Clone + PartialEq, K: Eq + std::hash::Hash + Clone>(
 
 /// `a <= b` for two RFC 3339 timestamps, compared as instants: clients write `...Z` and
 /// `...+00:00`, with and without fractions. Falls back to comparing the text when one does not parse.
-fn not_after(a: &str, b: &str) -> bool {
+pub(crate) fn not_after(a: &str, b: &str) -> bool {
     match (rfc3339_instant(a), rfc3339_instant(b)) {
         (Some(x), Some(y)) => x <= y,
         _ => a <= b,
@@ -235,7 +235,7 @@ fn not_after(a: &str, b: &str) -> bool {
 }
 
 /// Seconds since the Unix epoch and nanoseconds, for `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`.
-fn rfc3339_instant(s: &str) -> Option<(i64, u32)> {
+pub(crate) fn rfc3339_instant(s: &str) -> Option<(i64, u32)> {
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
         return None;
@@ -282,6 +282,28 @@ fn rfc3339_instant(s: &str) -> Option<(i64, u32)> {
     Some((days * 86_400 + h * 3600 + mi * 60 + sec - offset, nanos))
 }
 
+/// `secs`/`nanos` since the Unix epoch as `YYYY-MM-DDTHH:MM:SS.mmmZ` (the extension's `toISOString`).
+pub(crate) fn format_instant_millis(secs: i64, nanos: u32) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        nanos / 1_000_000
+    )
+}
+
 /// Keys for entries identified by `id`, made unique by occurrence (two custom fields may share
 /// a label; both are kept).
 fn occurrence_keys<T, K: Eq + std::hash::Hash + Clone>(list: &[T], id: impl Fn(&T) -> K) -> Vec<(K, usize)> {
@@ -307,14 +329,27 @@ pub enum Push {
 }
 
 /// What reached the server for an item while a newer edit of the same item stayed queued.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Clients may store it sealed (see the landing records in the extension and desktop queues).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Landed {
     /// The earlier edit went out exactly as queued (the server had not moved), at `revision`.
     AsQueued { revision: u64, item: Option<VaultItem> },
     /// The earlier edit went through the conflict policy (merged, copied or dropped).
-    /// `predecessor` is the item it carried (`None` for a delete).
-    Resolved { predecessor: Option<VaultItem> },
+    /// `predecessor` is the item it carried (`None` for a delete); `copies` are the conflict
+    /// copies it was saved as, at the revision each landed.
+    Resolved {
+        predecessor: Option<VaultItem>,
+        #[serde(default)]
+        copies: Vec<LandedCopy>,
+    },
+}
+
+/// A conflict copy that landed for a queued edit (see `Landed::Resolved`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedCopy {
+    pub id: String,
+    pub revision: u64,
 }
 
 pub struct SyncEngine;
@@ -338,8 +373,20 @@ impl SyncEngine {
     pub fn rebase_queued(landed: Landed, base_revision: Option<u64>, base: Option<VaultItem>) -> (Option<u64>, Option<VaultItem>) {
         match landed {
             Landed::AsQueued { revision, item } => (Some(revision), item),
-            Landed::Resolved { predecessor: Some(item) } => (base_revision, Some(item)),
-            Landed::Resolved { predecessor: None } => (base_revision, base),
+            Landed::Resolved { predecessor: Some(item), .. } => (base_revision, Some(item)),
+            Landed::Resolved { predecessor: None, .. } => (base_revision, base),
+        }
+    }
+
+    /// The conflict copies to delete along with the item. When an edit was saved as a conflict
+    /// copy (another device had deleted the item) and the edit queued after it deletes the item,
+    /// the user deleted what they saw, which is now the copy: the delete applies to it too, at
+    /// the revision the copy landed at (an edit of the copy elsewhere meanwhile goes through the
+    /// conflict policy as usual).
+    pub fn copies_to_delete(landed: &Landed, queued_is_delete: bool) -> &[LandedCopy] {
+        match landed {
+            Landed::Resolved { predecessor: Some(_), copies } if queued_is_delete => copies,
+            _ => &[],
         }
     }
 
@@ -666,7 +713,7 @@ impl SyncEngine {
             local_wins_lww,
         );
         merged.last_used_at = match (&local.last_used_at, &server.last_used_at) {
-            (Some(a), Some(b)) => Some(a.max(b).clone()),
+            (Some(a), Some(b)) => Some(if not_after(a, b) { b.clone() } else { a.clone() }),
             (Some(a), None) => Some(a.clone()),
             (None, Some(b)) => Some(b.clone()),
             (None, None) => None,
@@ -840,11 +887,42 @@ mod tests {
 
         // Merged with another device's change: keep the old revision (the server still counts as
         // moved) and merge against the earlier edit.
-        let (rev, base) = SyncEngine::rebase_queued(Landed::Resolved { predecessor: Some(mine.clone()) }, Some(5), Some(old_base.clone()));
+        let (rev, base) = SyncEngine::rebase_queued(Landed::Resolved { predecessor: Some(mine.clone()), copies: vec![] }, Some(5), Some(old_base.clone()));
         assert_eq!((rev, base.as_ref()), (Some(5), Some(&mine)));
 
         // The earlier edit was a delete that went through the conflict policy: nothing changes.
-        let (rev, base) = SyncEngine::rebase_queued(Landed::Resolved { predecessor: None }, Some(5), Some(old_base.clone()));
+        let (rev, base) = SyncEngine::rebase_queued(Landed::Resolved { predecessor: None, copies: vec![] }, Some(5), Some(old_base.clone()));
         assert_eq!((rev, base.as_ref()), (Some(5), Some(&old_base)));
+    }
+
+    #[test]
+    fn a_delete_queued_behind_an_edit_saved_as_a_copy_deletes_the_copy() {
+        let mine = VaultItem::new_login("Mine", "2026-12-01T00:00:00Z");
+        let copy = LandedCopy { id: "copy".into(), revision: 1 };
+        let forked = Landed::Resolved { predecessor: Some(mine.clone()), copies: vec![copy.clone()] };
+        assert_eq!(SyncEngine::copies_to_delete(&forked, true), [copy]);
+        // Only a delete follows the copy; a newer edit stays on the item.
+        assert!(SyncEngine::copies_to_delete(&forked, false).is_empty());
+        // A delete that went through the conflict policy made a copy of the other device's edit,
+        // not of anything this device showed.
+        let deleted = Landed::Resolved { predecessor: None, copies: vec![LandedCopy { id: "c".into(), revision: 1 }] };
+        assert!(SyncEngine::copies_to_delete(&deleted, true).is_empty());
+        // Sealed in the queue's landing records and read back.
+        let json = serde_json::to_string(&forked).unwrap();
+        assert_eq!(serde_json::from_str::<Landed>(&json).unwrap(), forked);
+        assert_eq!(
+            serde_json::from_str::<Landed>(r#"{"kind":"resolved","predecessor":null}"#).unwrap(),
+            Landed::Resolved { predecessor: None, copies: vec![] }
+        );
+    }
+
+    #[test]
+    fn instants_format_like_to_iso_string() {
+        for s in ["1970-01-01T00:00:00.000Z", "2026-12-02T09:07:00.209Z", "2000-02-29T23:59:59.999Z", "1969-12-31T23:59:59.500Z"] {
+            let (secs, nanos) = rfc3339_instant(s).unwrap();
+            assert_eq!(format_instant_millis(secs, nanos), s);
+        }
+        let (secs, nanos) = rfc3339_instant("2026-12-02T10:07:00.123456789+01:00").unwrap();
+        assert_eq!(format_instant_millis(secs, nanos), "2026-12-02T09:07:00.123Z");
     }
 }

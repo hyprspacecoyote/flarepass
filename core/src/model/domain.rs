@@ -3,7 +3,7 @@ use regex::RegexBuilder;
 use url::Url;
 
 use crate::error::{Result, VaultError};
-use crate::model::{UriMatchMode, UriRule, VaultItem};
+use crate::model::{UriMatchMode, UriRule, VaultItem, title_sort_key};
 
 const MAX_REGEX_LEN: usize = 160;
 const MAX_REGEX_TARGET_CHARS: usize = 512;
@@ -339,7 +339,7 @@ pub fn group_items_by_site<'a>(items: &'a [VaultItem]) -> BTreeMap<String, Vec<&
                 .cmp(&a.preferred_for_domain)
                 .then_with(|| b.favorite.cmp(&a.favorite))
                 .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| title_sort_key(&a.title).cmp(&title_sort_key(&b.title)))
         });
     }
 
@@ -354,6 +354,17 @@ pub fn match_items_for_url_with_rules<'a>(
     target_url: &str,
     never_fill_domains: &[String],
 ) -> Vec<&'a VaultItem> {
+    match_items_for_url_ranked(items, target_url, never_fill_domains, |i| i.last_used_at.clone())
+}
+
+/// [`match_items_for_url_with_rules`], ranking recent use by `last_used` (the session adds the
+/// uses recorded on the device). Which items match never depends on it, only their order.
+pub fn match_items_for_url_ranked<'a>(
+    items: impl IntoIterator<Item = &'a VaultItem>,
+    target_url: &str,
+    never_fill_domains: &[String],
+    last_used: impl Fn(&VaultItem) -> Option<String>,
+) -> Vec<&'a VaultItem> {
     if is_never_fill_url(target_url, never_fill_domains) {
         return Vec::new();
     }
@@ -362,7 +373,7 @@ pub fn match_items_for_url_with_rules<'a>(
     };
     let target_group = Some(group_of_host(&target_host));
 
-    let mut scored: Vec<(u8, &'a VaultItem)> = items
+    let scored: Vec<(u8, &'a VaultItem)> = items
         .into_iter()
         .filter(|item| !item.is_trashed())
         .filter_map(|item| {
@@ -398,22 +409,18 @@ pub fn match_items_for_url_with_rules<'a>(
         })
         .collect();
 
-    scored.sort_by(|(tier_a, a), (tier_b, b)| {
+    let mut ranked: Vec<(u8, Option<String>, &'a VaultItem)> = scored.into_iter().map(|(tier, item)| (tier, last_used(item), item)).collect();
+    ranked.sort_by(|(tier_a, used_a, a), (tier_b, used_b, b)| {
         tier_b
             .cmp(tier_a)
             .then_with(|| b.preferred_for_domain.cmp(&a.preferred_for_domain))
             .then_with(|| b.favorite.cmp(&a.favorite))
-            .then_with(|| {
-                b.last_used_at
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(a.last_used_at.as_deref().unwrap_or(""))
-            })
+            .then_with(|| used_b.as_deref().unwrap_or("").cmp(used_a.as_deref().unwrap_or("")))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    scored.into_iter().map(|(_, item)| item).collect()
+    ranked.into_iter().map(|(_, _, item)| item).collect()
 }
 
 /// Finds and ranks all matching vault items for a target browser URL (no global never-fill list).

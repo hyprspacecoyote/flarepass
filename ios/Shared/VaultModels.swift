@@ -37,6 +37,9 @@ public struct VaultItem: Codable, Identifiable, Hashable, Sendable {
     public var favorite: Bool
     public var preferredForDomain: Bool
     public var trashedAt: String?
+    /// Only set by older versions, which synced uses; this device's uses live in `item-uses.json`
+    /// and affect ranking only.
+    public var lastUsedAt: String?
 }
 
 public struct EncryptedItem: Codable, Equatable, Sendable {

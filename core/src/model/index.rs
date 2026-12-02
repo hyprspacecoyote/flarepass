@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::model::{AgentPolicy, VaultItem, VaultItemSummary, organize::SmartView};
+use crate::model::{AgentPolicy, VaultItem, VaultItemSummary, organize::SmartView, title_sort_key};
 
 /// Pre-computed search & display record for one vault item.
 /// Eliminates per-keystroke `VaultItem` cloning and `.to_ascii_lowercase()` heap allocations.
@@ -8,6 +8,8 @@ use crate::model::{AgentPolicy, VaultItem, VaultItemSummary, organize::SmartView
 struct IndexedEntry {
     summary: VaultItemSummary,
     title_lc: String,
+    /// What titles sort by (`title_sort_key`).
+    title_key: String,
     /// Pre-joined lowercase domains + URIs for single-pass substring search.
     domains_blob_lc: String,
     username_lc: Option<String>,
@@ -24,6 +26,12 @@ pub struct VaultSearchIndex {
 
 impl VaultSearchIndex {
     pub fn build<'a>(items: impl IntoIterator<Item = &'a VaultItem>) -> Self {
+        Self::build_ranked(items, |i| i.last_used_at.clone())
+    }
+
+    /// [`Self::build`], ranking recent use by `last_used` (the desktop app adds the uses it
+    /// recorded on the device to the item's own `last_used_at`).
+    pub fn build_ranked<'a>(items: impl IntoIterator<Item = &'a VaultItem>, last_used: impl Fn(&VaultItem) -> Option<String>) -> Self {
         let mut entries: Vec<IndexedEntry> = items
             .into_iter()
             .map(|item| {
@@ -43,12 +51,13 @@ impl VaultSearchIndex {
                 let title_lc = item.title.to_ascii_lowercase();
                 IndexedEntry {
                     summary: VaultItemSummary::from(item),
+                    title_key: title_sort_key(&item.title),
                     title_lc,
                     domains_blob_lc: domains_blob,
                     username_lc: item.username.as_deref().map(|u| u.to_ascii_lowercase()),
                     tags_lc: item.tags.iter().map(|t| t.to_ascii_lowercase()).collect(),
                     trashed: item.is_trashed(),
-                    last_used_at: item.last_used_at.clone(),
+                    last_used_at: last_used(item),
                 }
             })
             .collect();
@@ -59,7 +68,7 @@ impl VaultSearchIndex {
                 .favorite
                 .cmp(&a.summary.favorite)
                 .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-                .then_with(|| a.title_lc.cmp(&b.title_lc))
+                .then_with(|| a.title_key.cmp(&b.title_key))
         });
 
         Self { entries }
@@ -141,7 +150,7 @@ impl VaultSearchIndex {
             sb.cmp(sa)
                 .then_with(|| b.summary.preferred_for_domain.cmp(&a.summary.preferred_for_domain))
                 .then_with(|| b.summary.favorite.cmp(&a.summary.favorite))
-                .then_with(|| a.title_lc.cmp(&b.title_lc))
+                .then_with(|| a.title_key.cmp(&b.title_key))
         });
 
         scored.into_iter().map(|(_, e)| &e.summary).collect()

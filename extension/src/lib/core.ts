@@ -79,21 +79,24 @@ export const defaultKdf = () => op<{ kdf: KdfParams }>({ op: "default_kdf" }).kd
 /** What reached the server for an item while a newer edit of it stayed queued (`sync::Landed`). */
 export type Landed =
   | { kind: "as_queued"; revision: number; item: VaultItem | null }
-  | { kind: "resolved"; predecessor: VaultItem | null };
+  | { kind: "resolved"; predecessor: VaultItem | null; copies: LandedCopy[] };
+
+/** A conflict copy that landed for a queued edit, at its revision. */
+export type LandedCopy = { id: string; revision: number };
 
 /** The base a queued edit continues from once the edit queued before it landed (`SyncEngine::rebase_queued`). */
 export function rebaseQueued(landed: Landed, baseRevision: number | null, base: VaultItem | null) {
   return op<{ base_revision: number | null; base: VaultItem | null }>({ op: "rebase_queued", landed, base_revision: baseRevision, base });
 }
 
+/** The conflict copies a delete queued behind `landed` also deletes (`SyncEngine::copies_to_delete`). */
+export function copiesToDelete(landed: Landed, queuedIsDelete: boolean): LandedCopy[] {
+  return op<{ copies: LandedCopy[] }>({ op: "copies_to_delete", landed, queued_is_delete: queuedIsDelete }).copies;
+}
+
 export function assertNoKdfDowngrade(pinned: KdfParams, incoming: KdfParams): void {
   op({ op: "kdf_no_downgrade", pinned, incoming });
 }
-
-
-
-
-
 
 /**
  * A master key derived (Argon2id) inside the Rust core and kept there: only the auth key (sent to
@@ -199,6 +202,16 @@ export class VaultSession {
 
   unstage(itemId: string) {
     return this.op<{ changes: Changes }>({ op: "session_unstage", item_id: itemId }).changes;
+  }
+
+  /** Records a use for ranking only (never part of the item or synced); true if it moved forward. */
+  noteUse(itemId: string, at: string) {
+    return this.op<{ noted: boolean }>({ op: "session_note_use", item_id: itemId, at }).noted;
+  }
+
+  /** `noteUse` for many (item id → time), as stored on the device; returns how many moved forward. */
+  noteUses(uses: Record<string, string>) {
+    return this.op<{ noted: number }>({ op: "session_note_uses", uses }).noted;
   }
 
   sealPending(itemId: string, payload: string) {

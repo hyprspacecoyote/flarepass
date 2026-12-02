@@ -398,6 +398,19 @@ pub fn js_trim(s: &str) -> &str {
     })
 }
 
+/// The key titles sort by: lower case without accents, so "Écoute" sorts with the E's.
+pub fn title_sort_key(title: &str) -> String {
+    let lower = title.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
+        .normalize(&lower)
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .collect()
+}
+
 /// Fast in-memory search over non-trashed vault items by title, domain, URI, username, or tag.
 pub fn search_items<'a>(items: &'a [VaultItem], query: &str) -> Vec<&'a VaultItem> {
     search_items_with_trashed(items, query, false)
@@ -409,15 +422,22 @@ pub fn search_items_with_trashed<'a>(
     query: &str,
     include_trashed: bool,
 ) -> Vec<&'a VaultItem> {
+    search_items_ranked(items, query, include_trashed, |i| i.last_used_at.clone())
+}
+
+/// [`search_items_with_trashed`], ranking recent use by `last_used` (the session adds the uses
+/// recorded on the device to the item's own `last_used_at`).
+pub fn search_items_ranked<'a>(
+    items: impl IntoIterator<Item = &'a VaultItem>,
+    query: &str,
+    include_trashed: bool,
+    last_used: impl Fn(&VaultItem) -> Option<String>,
+) -> Vec<&'a VaultItem> {
     let q = js_trim(query).to_lowercase();
     if q.is_empty() {
         let mut all: Vec<&'a VaultItem> = items.into_iter().filter(|i| include_trashed || !i.is_trashed()).collect();
-        all.sort_by(|a, b| {
-            b.favorite
-                .cmp(&a.favorite)
-                .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-        });
+        // Stable: equal keys keep the callers' (id) order.
+        all.sort_by_cached_key(|i| (std::cmp::Reverse(i.favorite), std::cmp::Reverse(last_used(i)), title_sort_key(&i.title)));
         return all;
     }
 
@@ -449,11 +469,8 @@ pub fn search_items_with_trashed<'a>(
         })
         .collect();
 
-    scored.sort_by(|(sa, a), (sb, b)| {
-        sb.cmp(sa)
-            .then_with(|| b.preferred_for_domain.cmp(&a.preferred_for_domain))
-            .then_with(|| b.favorite.cmp(&a.favorite))
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    scored.sort_by_cached_key(|(score, i)| {
+        (std::cmp::Reverse(*score), std::cmp::Reverse(i.preferred_for_domain), std::cmp::Reverse(i.favorite), title_sort_key(&i.title))
     });
     scored.into_iter().map(|(_, i)| i).collect()
 }

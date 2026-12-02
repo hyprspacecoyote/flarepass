@@ -33,6 +33,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             serviceIdentifiers: serviceIdentifiers.map { ($0.identifier, $0.type == .URL) }
         )
         if let chosen, let username = chosen.username, let password = chosen.password {
+            store.recordUse(itemId: chosen.id)
             let credential = ASPasswordCredential(user: username, password: password)
             extensionContext.completeRequest(withSelectedCredential: credential, completionHandler: nil)
             return

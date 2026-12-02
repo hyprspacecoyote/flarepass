@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::crypto::{DecryptedEntry, EncryptedItem, UnlockedKeys};
 use crate::error::{Result, VaultError};
-use crate::model::domain::{match_items_for_url_with_rules, site_group_key};
-use crate::model::{PasskeyRecord, UriMatchMode, VaultItem, search_items_with_trashed};
+use crate::model::domain::{match_items_for_url_ranked, site_group_key};
+use crate::model::{PasskeyRecord, UriMatchMode, VaultItem, search_items_ranked};
 use crate::sync::{LocalVaultState, PendingOp, SyncEngine, SyncPullResponse};
 
 const PENDING_AAD_PREFIX: &str = "vw-v1:pending-op:";
@@ -89,6 +89,9 @@ pub struct VaultSession {
     pending_upserts: HashMap<String, VaultItem>,
     pending_deletes: HashSet<String>,
     index: SiteIndex,
+    /// Uses recorded on this device (item id → time), for ranking only: never part of an item,
+    /// never sent (`note_use`).
+    uses: HashMap<String, String>,
 }
 
 impl VaultSession {
@@ -99,6 +102,7 @@ impl VaultSession {
             pending_upserts: HashMap::new(),
             pending_deletes: HashSet::new(),
             index: SiteIndex::default(),
+            uses: HashMap::new(),
         }
     }
 
@@ -236,6 +240,34 @@ impl VaultSession {
         changes
     }
 
+    /// Records a use of `id` (a fill, a copied secret, a passkey sign-in) at `at`. Uses rank
+    /// matches and the list, most recent first. They are kept by each device and handed back
+    /// here after unlock; they are never written into an item, so they are never synced: the
+    /// server does not learn when an item is used, and a use never conflicts with an edit or a
+    /// delete made elsewhere. Returns whether the recorded time moved forward.
+    pub fn note_use(&mut self, id: &str, at: &str) -> bool {
+        let Some((secs, nanos)) = crate::sync::rfc3339_instant(at) else { return false };
+        if self.get(id).is_none() {
+            return false;
+        }
+        let at = crate::sync::format_instant_millis(secs, nanos);
+        match self.uses.get(id) {
+            Some(prev) if crate::sync::not_after(&at, prev) => false,
+            _ => {
+                self.uses.insert(id.to_string(), at);
+                true
+            }
+        }
+    }
+
+    /// When `item` was last used: the later of its own `last_used_at` and a use on this device.
+    fn last_used(&self, item: &VaultItem) -> Option<String> {
+        match (item.last_used_at.as_deref(), self.uses.get(&item.id)) {
+            (Some(a), Some(b)) => Some(if crate::sync::not_after(a, b) { b.clone() } else { a.to_string() }),
+            (a, b) => a.map(str::to_string).or_else(|| b.cloned()),
+        }
+    }
+
     /// Drops a queued edit without committing it (e.g. the server already deleted the item).
     pub fn unstage(&mut self, id: &str) -> Changes {
         self.pending_upserts.remove(id);
@@ -267,11 +299,11 @@ impl VaultSession {
     pub fn match_url(&self, url: &str, never_fill: &[String]) -> Vec<&VaultItem> {
         let mut candidates: Vec<&str> = self.index.candidates(url).into_iter().collect();
         candidates.sort_unstable();
-        match_items_for_url_with_rules(candidates.into_iter().filter_map(|id| self.get(id)), url, never_fill)
+        match_items_for_url_ranked(candidates.into_iter().filter_map(|id| self.get(id)), url, never_fill, |i| self.last_used(i))
     }
 
     pub fn search(&self, query: &str, include_trashed: bool) -> Vec<&VaultItem> {
-        search_items_with_trashed(self.items(), query, include_trashed)
+        search_items_ranked(self.items(), query, include_trashed, |i| self.last_used(i))
     }
 
     /// Passkeys for `rp_id` (optionally limited to `allow` credential ids), preferred logins first.

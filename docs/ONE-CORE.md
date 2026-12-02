@@ -50,7 +50,21 @@ byte for byte on 12,000+ generated cases) and the autofill regression vectors.
   what landed (`SyncEngine::rebase_queued`). If the earlier edit was merged with another
   device's change, the newer one is merged again rather than pushed over it. A queued delete in
   that position keeps the merged content as a conflict copy, as any delete of an item changed
-  elsewhere does.
+  elsewhere does. If the earlier edit was itself saved as a conflict copy (another device had
+  deleted the item), a delete queued behind it deletes the copy too
+  (`SyncEngine::copies_to_delete`): the user deleted what they saw.
+- Before the last write of a queued edit goes out, the extension and desktop record what the
+  edit will land as, sealed like the queue, and mark the record confirmed as soon as the
+  server accepts (that step needs no key). If the vault locks before the edit is settled, the
+  next flush settles it from the record, so an edit queued behind it still continues from
+  what landed.
+- Uses (a fill, a copied password, username or 2FA code, a passkey sign-in) rank matches and
+  the list, most recent first. Each device keeps its own (item id and time only: extension
+  storage, the desktop database, the iOS App Group) and hands them to the core after unlock
+  (`VaultSession::note_use`). They are never written into an item, so they are not synced:
+  the server does not learn when an item is used, and a use never conflicts with an edit or a
+  delete made on another device. A `last_used_at` already in an item still counts.
+- Titles sort without their accents (`model::title_sort_key`), so "Écoute" sorts with the E's.
 
 ## Building
 

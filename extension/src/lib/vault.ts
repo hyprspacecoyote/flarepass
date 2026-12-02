@@ -11,6 +11,7 @@ import {
   pinUnwrap,
   pinWrap,
   rebaseQueued,
+  copiesToDelete,
   VaultSession,
   type Changes,
   type Landed,
@@ -46,12 +47,30 @@ async function sessionIdForToken(token: string): Promise<string> {
 export const NEVER_LOCK = -1;
 const PIN_KEY = "vw_pin_blob_v1";
 const PENDING_OPS_KEY = "vw_pending_ops_v1";
+/** Per item: what a queued edit's flush wrote, so it is settled even if the vault locked first (`LandingRecord`). */
+const LANDINGS_KEY = "vw_pending_landed_v1";
+/** Item id → time of its last use in this browser (`markUsed`). No names, sites or secrets. */
+const USES_KEY = "vw_item_uses_v1";
+const MAX_USES = 2000;
 const MAX_PIN_ATTEMPTS = 5;
 
 interface EncryptedPendingOp {
   itemId: string;
   nonce_b64: string;
   ciphertext_b64: string;
+}
+
+/**
+ * What a queued entry's flush wrote: the `Landed` it settles with, sealed like the queue, written
+ * before the last request goes out and `confirmed` once the server accepted it (that step needs
+ * no key, so it happens even if the vault locks while the request is in flight). A confirmed
+ * record settles the entry on the next flush when locking prevented settling it then.
+ */
+interface LandingRecord {
+  key: string;
+  nonce_b64: string;
+  ciphertext_b64: string;
+  confirmed: boolean;
 }
 
 /** The item to change does not exist (any more). */
@@ -165,6 +184,7 @@ export class ExtensionVaultStore {
     this.vaultKeyB64 = null;
     this.decryptedItems.clear();
     this.lastLanded.clear();
+    this.usesApplied = false;
   }
 
   /** Logins to offer on `targetUrl`, best first (decided by the Rust core). */
@@ -284,7 +304,9 @@ export class ExtensionVaultStore {
     await this.persistEncryptedItems(Object.values(this.cache.encryptedItems));
   }
 
+  /** Forgets the cached items of a vault being replaced (another server or account), with this browser's uses of them. */
   private async clearPersistedItems(): Promise<void> {
+    await chrome.storage.local.remove(USES_KEY);
     const keys = Object.keys(this.cache.encryptedItems).map((id) => `${ITEM_KEY_PREFIX}${id}`);
     if (keys.length > 0) {
       await chrome.storage.local.remove(keys);
@@ -558,6 +580,7 @@ export class ExtensionVaultStore {
    */
   private async enqueuePendingOp(payload: PendingOpPayload, joined?: Joined): Promise<void> {
     const itemId = payload.kind === "upsert" ? payload.item.id : payload.itemId;
+    let copyDeletes: EncryptedPendingOp[] = [];
     await this.withPendingOpsLock(async () => {
       const queued = await this.loadEncryptedPendingOps();
       const inherit = (first: PendingOpPayload) => {
@@ -575,18 +598,93 @@ export class ExtensionVaultStore {
         inherit(joined.op);
         const last = this.lastLanded.get(itemId);
         const landed: Landed =
-          last && last.key === joined.key ? last.landed : { kind: "resolved", predecessor: joined.op.kind === "upsert" ? joined.op.item : null };
+          last && last.key === joined.key
+            ? last.landed
+            : { kind: "resolved", predecessor: joined.op.kind === "upsert" ? joined.op.item : null, copies: [] };
         const next = rebaseQueued(landed, payload.baseRevision ?? null, payload.kind === "upsert" ? (payload.base ?? null) : null);
         if (next.base_revision === null) delete payload.baseRevision;
         else payload.baseRevision = next.base_revision;
         if (payload.kind === "upsert") payload.base = next.base;
+        copyDeletes = this.copyDeletes(landed, payload, queued);
       }
       const { nonce_b64, ciphertext_b64 } = this.session.sealPending(itemId, JSON.stringify(payload));
       await chrome.storage.local.set({
-        [PENDING_OPS_KEY]: [...queued.filter((op) => op.itemId !== itemId), { itemId, nonce_b64, ciphertext_b64 }],
+        [PENDING_OPS_KEY]: [...queued.filter((op) => op.itemId !== itemId), { itemId, nonce_b64, ciphertext_b64 }, ...copyDeletes],
       });
     });
     this.mirror(this.session.stage(itemId, payload.kind === "upsert" ? payload.item : null));
+    for (const d of copyDeletes) this.mirror(this.session.stage(d.itemId, null));
+  }
+
+  /**
+   * Queue entries deleting the conflict copies `landed` made, when `next` (the edit queued behind
+   * it) deletes the item: the user deleted what they saw, which became the copy
+   * (`SyncEngine::copies_to_delete`). A copy that already has an entry of its own keeps it.
+   */
+  private copyDeletes(landed: Landed, next: PendingOpPayload | null, queued: EncryptedPendingOp[]): EncryptedPendingOp[] {
+    if (next?.kind !== "delete") return [];
+    return copiesToDelete(landed, true)
+      .filter((copy) => !queued.some((op) => op.itemId === copy.id))
+      .map((copy) => {
+        const del: PendingOpPayload = { kind: "delete", itemId: copy.id, deletedAt: next.deletedAt, baseRevision: copy.revision };
+        return { itemId: copy.id, ...this.session.sealPending(copy.id, JSON.stringify(del)) };
+      });
+  }
+
+  private async loadLandings(): Promise<Record<string, LandingRecord>> {
+    const raw = await chrome.storage.local.get(LANDINGS_KEY);
+    const v = raw[LANDINGS_KEY];
+    return v && typeof v === "object" ? (v as Record<string, LandingRecord>) : {};
+  }
+
+  private async saveLandings(records: Record<string, LandingRecord>): Promise<void> {
+    await chrome.storage.local.set({ [LANDINGS_KEY]: records });
+  }
+
+  /** Records what queue entry `key` lands as (sealed; `confirmed` once the server accepted it). Returns the record's nonce. */
+  private async writeLanding(itemId: string, key: string, landed: Landed, confirmed: boolean): Promise<string> {
+    // Sealed under its own name, so a record can never pass for a queue entry or the reverse.
+    const sealed = this.session.sealPending(`landed:${itemId}`, JSON.stringify(landed));
+    const records = await this.loadLandings();
+    records[itemId] = { key, ...sealed, confirmed };
+    await this.saveLandings(records);
+    return sealed.nonce_b64;
+  }
+
+  /** Marks the record written as `nonce` accepted by the server. Needs no key: works while locked. */
+  private async confirmLanding(itemId: string, nonce: string): Promise<void> {
+    const records = await this.loadLandings();
+    const record = records[itemId];
+    if (record?.nonce_b64 !== nonce) return;
+    record.confirmed = true;
+    await this.saveLandings(records);
+  }
+
+  /** The confirmed landing recorded for `itemId`, if any; unreadable records are dropped. */
+  private async confirmedLanding(itemId: string): Promise<{ key: string; landed: Landed } | null> {
+    const records = await this.loadLandings();
+    const record = records[itemId];
+    if (!record?.confirmed) return null;
+    try {
+      const landed = JSON.parse(this.session.openPending(`landed:${itemId}`, record.nonce_b64, record.ciphertext_b64)) as Landed;
+      return { key: record.key, landed };
+    } catch {
+      if (!this.vault) return null;
+      delete records[itemId];
+      await this.saveLandings(records);
+      return null;
+    }
+  }
+
+  /** Drops landing records of items with nothing queued (their entry was settled or removed). */
+  private async pruneLandings(queue: EncryptedPendingOp[]): Promise<void> {
+    await this.withPendingOpsLock(async () => {
+      const records = await this.loadLandings();
+      const stale = Object.keys(records).filter((id) => !queue.some((op) => op.itemId === id));
+      if (stale.length === 0) return;
+      for (const id of stale) delete records[id];
+      await this.saveLandings(records);
+    });
   }
 
   /**
@@ -596,12 +694,14 @@ export class ExtensionVaultStore {
    * afterwards never joins a stale entry.
    */
   private async settleLanded(key: string, itemId: string, landed: Landed): Promise<void> {
+    let copyDeletes: EncryptedPendingOp[] = [];
     await this.withPendingOpsLock(async () => {
-      // Locked (or locked and unlocked again) meanwhile: change nothing. The landed entry replays
-      // as a no-op merge on the next flush, and a newer entry keeps the base it had.
+      // Locked (or locked and unlocked again) meanwhile: change nothing here. The landing record
+      // the flush confirmed settles the entry on the next flush (`flushPendingOpsNow`).
       const session = this.vault;
       if (!session) return;
       const latest = await this.loadEncryptedPendingOps();
+      const records = await this.loadLandings();
       if (this.vault !== session) return;
       let next: PendingOpPayload | null = null;
       const remaining = latest
@@ -620,12 +720,16 @@ export class ExtensionVaultStore {
             return encOp;
           }
         });
-      if (remaining.length === 0) await chrome.storage.local.remove(PENDING_OPS_KEY);
-      else await chrome.storage.local.set({ [PENDING_OPS_KEY]: remaining });
+      copyDeletes = this.copyDeletes(landed, next, remaining);
+      remaining.push(...copyDeletes);
+      // The queue and the entry's landing record change in one write, so neither outlives the other.
+      if (records[itemId]?.key === key) delete records[itemId];
+      await chrome.storage.local.set({ [PENDING_OPS_KEY]: remaining, [LANDINGS_KEY]: records });
       if (this.vault !== session) return; // locked during the write: keep no item contents
       this.lastLanded.set(itemId, { key, landed });
       const shown = next as PendingOpPayload | null;
       this.mirror(shown ? this.session.stage(itemId, shown.kind === "upsert" ? shown.item : null) : this.session.unstage(itemId));
+      for (const d of copyDeletes) this.mirror(this.session.stage(d.itemId, null));
     });
   }
 
@@ -653,8 +757,35 @@ export class ExtensionVaultStore {
     let flushed = 0;
     let revoked = false;
 
-    for (const encOp of queue) {
-      const key = `${encOp.itemId}:${encOp.nonce_b64}`;
+    await this.pruneLandings(queue);
+    let pulledSinceLanding = false;
+    for (let encOp of queue) {
+      let key = `${encOp.itemId}:${encOp.nonce_b64}`;
+      // An entry landed before, but the vault locked before it was settled: settle it now.
+      const landing = await this.confirmedLanding(encOp.itemId);
+      if (landing) {
+        await this.settleLanded(landing.key, encOp.itemId, landing.landed);
+        if (!this.vault) break;
+        if (landing.key === key) {
+          flushed++;
+          continue;
+        }
+        // What landed was never committed here: pull it before planning against it.
+        if (!pulledSinceLanding) {
+          try {
+            await this.applyPull(await api.syncPull(this.cache.lastSyncSeq));
+            pulledSinceLanding = true;
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) revoked = true;
+            break;
+          }
+        }
+        // This entry was queued behind the one that landed and has just been rebased onto it.
+        const current = (await this.withPendingOpsLock(() => this.loadEncryptedPendingOps())).find((op) => op.itemId === encOp.itemId);
+        if (!current) continue;
+        encOp = current;
+        key = `${encOp.itemId}:${encOp.nonce_b64}`;
+      }
       let payload: PendingOpPayload;
       try {
         payload = this.openPendingOp(encOp);
@@ -666,7 +797,7 @@ export class ExtensionVaultStore {
       }
 
       try {
-        await this.settleLanded(key, encOp.itemId, await this.pushOpWithConflictRetry(api, payload));
+        await this.settleLanded(key, encOp.itemId, await this.pushOpWithConflictRetry(api, payload, key));
         flushed++;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -699,11 +830,24 @@ export class ExtensionVaultStore {
     return flushed;
   }
 
-  /** PUTs at `expectedRevision` (default: the current revision), commits once the server accepts, and returns the new revision. */
-  private async putAndCommit(api: WorkerApiClient, item: VaultItem | null, itemId: string, nowIso: string, expectedRevision?: number, keepShown = false): Promise<number> {
+  /**
+   * PUTs at `expectedRevision` (default: the current revision), commits once the server accepts,
+   * and returns the new revision. `landing` (the last write of a queued entry's flush): records
+   * what the entry lands as before sending, and confirms it as soon as the server accepts.
+   */
+  private async putAndCommit(
+    api: WorkerApiClient,
+    item: VaultItem | null,
+    itemId: string,
+    nowIso: string,
+    expectedRevision?: number,
+    keepShown = false,
+    landing?: { entryItemId: string; key: string; landed: (revision: number) => Landed },
+  ): Promise<number> {
     const { encrypted: enc, expected_revision } = item
       ? this.session.encryptItem(item, nowIso, expectedRevision)
       : this.session.encryptTombstone(itemId, nowIso, expectedRevision);
+    const record = landing && (await this.writeLanding(landing.entryItemId, landing.key, landing.landed(enc.revision), false));
     await api.putItem(itemId, {
       expected_revision,
       item_revision: enc.revision,
@@ -713,6 +857,7 @@ export class ExtensionVaultStore {
       deleted: enc.deleted,
       updated_at: enc.updated_at,
     });
+    if (landing && record) await this.confirmLanding(landing.entryItemId, record);
     // `keepShown` (a queued edit landing): committing drops what is staged for the item, so stage
     // what was shown again in the same step; `settleLanded` decides what is shown next.
     const shown = keepShown ? (this.decryptedItems.get(itemId) ?? null) : undefined;
@@ -724,12 +869,20 @@ export class ExtensionVaultStore {
   }
 
   /** Pushes a planned write at the revision it was planned against (if the server moved since, it answers 409); returns what landed. */
-  private async pushOp(api: WorkerApiClient, op: PendingOpPayload, nowIso: string, keepShown = false): Promise<{ revision: number; item: VaultItem | null }> {
-    if (op.kind === "upsert") {
-      const item = { ...op.item, updated_at: nowIso };
-      return { revision: await this.putAndCommit(api, item, op.item.id, nowIso, op.baseRevision, keepShown), item };
-    }
-    return { revision: await this.putAndCommit(api, null, op.itemId, op.deletedAt, op.baseRevision, keepShown), item: null };
+  private async pushOp(
+    api: WorkerApiClient,
+    op: PendingOpPayload,
+    nowIso: string,
+    keepShown = false,
+    landing?: { entryItemId: string; key: string; landed: (revision: number, item: VaultItem | null) => Landed },
+  ): Promise<{ revision: number; item: VaultItem | null }> {
+    const item = op.kind === "upsert" ? { ...op.item, updated_at: nowIso } : null;
+    const hook = landing && { ...landing, landed: (revision: number) => landing.landed(revision, item) };
+    const revision =
+      op.kind === "upsert"
+        ? await this.putAndCommit(api, item, op.item.id, nowIso, op.baseRevision, keepShown, hook)
+        : await this.putAndCommit(api, null, op.itemId, op.deletedAt, op.baseRevision, keepShown, hook);
+    return { revision, item };
   }
 
   /** The writes the core plans for `op` against the current server state (`SyncEngine::plan_flush`), and whether it goes out as queued. */
@@ -752,8 +905,10 @@ export class ExtensionVaultStore {
    * copy under a deterministic id, or nothing). A 409 (the server moved again meanwhile) pulls
    * and plans again, at most twice.
    */
-  private async pushOpWithConflictRetry(api: WorkerApiClient, op: PendingOpPayload): Promise<Landed> {
+  private async pushOpWithConflictRetry(api: WorkerApiClient, op: PendingOpPayload, key: string): Promise<Landed> {
     const originalId = op.kind === "upsert" ? op.item.id : op.itemId;
+    const predecessor = op.kind === "upsert" ? op.item : null;
+    const copies: { id: string; revision: number }[] = [];
     const stagedCopies = new Set<string>();
     const stageCopies = (ops: PendingOpPayload[]) => {
       for (const d of ops) {
@@ -773,9 +928,23 @@ export class ExtensionVaultStore {
         const next = pushes[0]!;
         const nowIso = new Date().toISOString();
         try {
-          const isOriginal = (next.kind === "upsert" ? next.item.id : next.itemId) === originalId;
-          const landed = await this.pushOp(api, next, nowIso, isOriginal);
+          const targetId = next.kind === "upsert" ? next.item.id : next.itemId;
+          const isOriginal = targetId === originalId;
+          // The last write records what the entry lands as, in case the vault locks before it is settled.
+          const landing =
+            pushes.length === 1
+              ? {
+                  entryItemId: originalId,
+                  key,
+                  landed: (revision: number, item: VaultItem | null): Landed =>
+                    direct && isOriginal
+                      ? { kind: "as_queued", revision, item }
+                      : { kind: "resolved", predecessor, copies: isOriginal || next.kind !== "upsert" ? [...copies] : [...copies, { id: targetId, revision }] },
+                }
+              : undefined;
+          const landed = await this.pushOp(api, next, nowIso, isOriginal, landing);
           if (isOriginal) wrote = landed;
+          else if (next.kind === "upsert") copies.push({ id: targetId, revision: landed.revision });
           if (next.kind === "upsert") stagedCopies.delete(next.item.id);
           pushes = pushes.slice(1);
         } catch (err) {
@@ -792,9 +961,11 @@ export class ExtensionVaultStore {
       for (const id of stagedCopies) this.mirror(this.session.unstage(id));
     }
     // Everything planned for the edit is on the server; `settleLanded` updates what is shown.
-    return direct && wrote
-      ? { kind: "as_queued", revision: wrote.revision, item: wrote.item }
-      : { kind: "resolved", predecessor: op.kind === "upsert" ? op.item : null };
+    const landed: Landed =
+      direct && wrote ? { kind: "as_queued", revision: wrote.revision, item: wrote.item } : { kind: "resolved", predecessor, copies };
+    // Nothing went out (the conflict policy dropped the edit): record that too, while unlocked.
+    if (this.vault) await this.writeLanding(originalId, key, landed, true);
+    return landed;
   }
 
   /**
@@ -878,6 +1049,37 @@ export class ExtensionVaultStore {
       if (next === item) return { queued: false }; // nothing to change
       return this.saveItemNow(next);
     });
+  }
+
+  /**
+   * Records a use of the item (a fill, a copied password or code, a passkey sign-in), so it ranks
+   * first among matches and in the list. Kept in this browser only and handed to the core for
+   * ranking (`VaultSession::note_use`): never written into the item or synced, so the server
+   * does not learn when an item is used and a use never conflicts with a change made elsewhere.
+   */
+  async markUsed(itemId: string): Promise<void> {
+    if (!this.vault || !this.isUnlocked()) return;
+    const at = new Date().toISOString();
+    if (!this.session.noteUse(itemId, at)) return;
+    this.version++; // lists ranked before this use are stale
+    // One stored write at a time, so two uses at once both reach storage.
+    const write = this.usesWrite.then(async () => {
+      const uses = await this.loadUses();
+      if (uses[itemId] && uses[itemId] >= at) return;
+      uses[itemId] = at;
+      const kept = Object.entries(uses).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, MAX_USES);
+      await chrome.storage.local.set({ [USES_KEY]: Object.fromEntries(kept) });
+    });
+    // Ranking only: a use that is not stored is forgotten at the next unlock.
+    this.usesWrite = write.catch(() => {});
+    await this.usesWrite;
+  }
+
+  private usesWrite: Promise<void> = Promise.resolve();
+
+  private async loadUses(): Promise<Record<string, string>> {
+    const raw = (await chrome.storage.local.get(USES_KEY))[USES_KEY];
+    return raw && typeof raw === "object" ? (raw as Record<string, string>) : {};
   }
 
   /**
@@ -1265,7 +1467,10 @@ export class ExtensionVaultStore {
     this.mirror(this.vault.load(Object.values(this.cache.encryptedItems), this.cache.lastSyncSeq).changes);
   }
 
-  /** Shows queued offline edits on top of the server state (they survive service-worker restarts). */
+  /**
+   * After unlock: shows queued offline edits on top of the server state (they survive
+   * service-worker restarts), and hands the core the uses recorded in this browser.
+   */
   private async overlayPendingOps(): Promise<void> {
     for (const encOp of await this.loadEncryptedPendingOps()) {
       if (!this.vault) return;
@@ -1276,5 +1481,15 @@ export class ExtensionVaultStore {
         // Ignore unreadable entries; flushPendingOps will prune them.
       }
     }
+    if (this.usesApplied) return; // once per unlock: the session keeps them across pulls
+    const session = this.vault;
+    const uses = await this.loadUses();
+    // Locked (or locked and unlocked again) meanwhile: that unlock hands them over itself.
+    if (!session || this.vault !== session || this.usesApplied) return;
+    this.usesApplied = true;
+    if (session.noteUses(uses) > 0) this.version++;
   }
+
+  /** Whether the uses stored in this browser were handed to the current session. */
+  private usesApplied = false;
 }

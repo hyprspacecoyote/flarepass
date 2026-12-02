@@ -112,3 +112,18 @@ private func envelope(_ result: [String: Any]) throws -> EncryptedItem {
         #expect(!source.contains(forbidden), "AutoFill extension has its own matching: \(forbidden)")
     }
 }
+
+/// A use recorded on this device (iOS never writes to the server) ranks that login first.
+@Test func swiftUsesOnThisDeviceRankTheLoginFirst() throws {
+    let key = Data(repeating: 5, count: 32)
+    let k = key.base64EncodedString()
+    let a = "44444444-4444-4444-8444-444444444444", b = "55555555-5555-4555-8555-555555555555"
+    let encA = try envelope(raw(["op": "encrypt_item", "vault_key_b64": k, "item": item(a, title: "Alpha", domain: "shop.example", password: "pa"), "revision": 1, "updated_at": "t"]))
+    let encB = try envelope(raw(["op": "encrypt_item", "vault_key_b64": k, "item": item(b, title: "Beta", domain: "shop.example", password: "pb"), "revision": 1, "updated_at": "t"]))
+    let vault = try UnlockedVault(vaultKey: key, cached: [encA, encB])
+    #expect(vault.autofillLogin(serviceIdentifiers: [("shop.example", false)])?.id == a)
+    vault.noteUses([b: "2026-12-02T10:00:00.000Z", "66666666-6666-4666-8666-666666666666": "2026-12-02T10:00:00.000Z"])
+    #expect(vault.autofillLogin(serviceIdentifiers: [("shop.example", false)])?.id == b)
+    #expect(try vault.search("").map(\.id) == [b, a])
+    #expect(vault.items[b]?.lastUsedAt == nil) // ranking only, never part of the item
+}
