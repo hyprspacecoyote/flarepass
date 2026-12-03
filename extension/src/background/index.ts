@@ -1085,27 +1085,20 @@ async function handleMessage(
       return { ok: true, dataUrl };
     }
 
-    case "IMPORT_BITWARDEN": {
+    case "IMPORT_BITWARDEN":
+    case "IMPORT_CSV":
+    case "IMPORT_ONEPASSWORD": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const report = importBitwardenJson(String(msg.json ?? ""));
-      // Importing an export again adds only what is not in the vault already.
+      const report =
+        msg.type === "IMPORT_CSV"
+          ? importGenericCsv(String(msg.text ?? ""))
+          : msg.type === "IMPORT_ONEPASSWORD"
+            ? importOnePasswordJson(String(msg.json ?? ""))
+            : importBitwardenJson(String(msg.json ?? ""));
+      // Importing a file again adds only what is not in the vault already.
       const { items, skipped } = store.newItemsOnly(report.items);
       await store.saveItems(items);
       return { ok: true, imported: items.length, skipped, warnings: report.warnings };
-    }
-
-    case "IMPORT_CSV": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const report = importGenericCsv(String(msg.text ?? ""));
-      await store.saveItems(report.items);
-      return { ok: true, imported: report.items.length, warnings: report.warnings };
-    }
-
-    case "IMPORT_ONEPASSWORD": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const report = importOnePasswordJson(String(msg.json ?? ""));
-      await store.saveItems(report.items);
-      return { ok: true, imported: report.items.length, warnings: report.warnings };
     }
 
     case "EXPORT_BACKUP": {

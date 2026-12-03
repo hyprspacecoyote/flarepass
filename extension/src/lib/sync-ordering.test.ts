@@ -1,7 +1,7 @@
 // Orderings of offline edits, pulls, 409s, 503s and direct saves against a mock Worker, driving
 // the real ExtensionVaultStore. From review round 4.
 import { describe, expect, it } from "vitest";
-import { bytesToBase64, callCore, importBitwardenJson, randomBytes } from "./core.js";
+import { bytesToBase64, callCore, importBitwardenJson, importGenericCsv, importOnePasswordJson, randomBytes } from "./core.js";
 import type { EncryptedItem, VaultItem } from "./types.js";
 import { ExtensionVaultStore } from "./vault.js";
 
@@ -553,6 +553,29 @@ describe("sync orderings", () => {
     expect(await importOnce()).toEqual({ added: 1, skipped: 1 });
     expect(store.getItems().length).toBe(3);
     expect(store.getItemById(first.id)!.password).toBe("changed-in-flarepass");
+  });
+
+  it("S26: importing the same CSV or 1Password file again adds only what is not in the vault", async () => {
+    const env = setup(); const key = randomBytes(32);
+    const store = await unlocked(key, env);
+    const csv = "name,url,username,password,totp\nGitHub,https://github.com,a,pw,JBSWY3DPEHPK3PXP\nGitHub,https://github.com,a,pw,JBSWY3DPEHPK3PXP\nBank,https://bank.example,b,pw2,\n";
+    const onepux = JSON.stringify({ accounts: [{ vaults: [{ attrs: { name: "Personal" }, items: [{
+      uuid: "11111111-1111-4111-8111-111111111111", favIndex: 1,
+      overview: { title: "Stripe", url: "https://dashboard.stripe.com/login", tags: ["work"] },
+      details: { loginFields: [{ designation: "username", value: "nick@example.com" }, { designation: "password", value: "stripe-pw" }] },
+    }] }] }] });
+    const importOnce = async (items: VaultItem[]) => {
+      const r = store.newItemsOnly(items);
+      await store.saveItems(r.items);
+      return { added: r.items.length, skipped: r.skipped };
+    };
+    // The CSV repeats GitHub: imported once.
+    expect(await importOnce(importGenericCsv(csv).items)).toEqual({ added: 2, skipped: 1 });
+    expect(await importOnce(importOnePasswordJson(onepux).items)).toEqual({ added: 1, skipped: 0 });
+    await store.sync();
+    expect(await importOnce(importGenericCsv(csv).items)).toEqual({ added: 0, skipped: 3 });
+    expect(await importOnce(importOnePasswordJson(onepux).items)).toEqual({ added: 0, skipped: 1 });
+    expect(store.getItems().map((i) => i.title).sort()).toEqual(["Bank", "GitHub", "Stripe"]);
   });
 
   it("S23: a lock after a queued edit landed but before it was settled keeps the revert queued behind it", async () => {
