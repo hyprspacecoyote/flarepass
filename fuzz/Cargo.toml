@@ -1,0 +1,22 @@
+[package]
+name = "flarepass-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+flarepass-core = { path = "../core", features = ["spec"] }
+
+[[bin]]
+name = "autofill"
+path = "fuzz_targets/autofill.rs"
+test = false
+doc = false
+bench = false
+
+# Not part of the main workspace: cargo-fuzz builds it with nightly + sanitizers.
+[workspace]

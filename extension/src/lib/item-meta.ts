@@ -1,6 +1,6 @@
 // Folder, category and port-scope helpers shared by the background worker and tests.
 import { detectCategory, type Category } from "../../../ui/categories.js";
-import { normalizeHostWithPort } from "./domain.js";
+import { normalizeHostWithPort } from "./core.js";
 import type { UriRule, VaultItem } from "./types.js";
 
 /** An item's folder is its first tag; Bitwarden and CSV imports store the folder name there. */

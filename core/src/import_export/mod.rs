@@ -1,5 +1,7 @@
 pub mod bitwarden;
+pub mod csv;
 pub mod ente;
+pub mod onepassword;
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +10,66 @@ use crate::crypto::{
 };
 use crate::error::{Result, VaultError};
 use crate::model::VaultItem;
+
+/// Items produced by an importer plus per-row warnings (a bad row never aborts the import).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    pub items: Vec<VaultItem>,
+    pub warnings: Vec<String>,
+}
+
+pub use crate::model::js_trim;
+
+/// A digest of what an item holds, leaving out what an import always changes (id, created,
+/// updated and last-used times). Two items with the same digest are the same entry.
+fn content_digest(item: &VaultItem) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    // A copy with those fields blanked (it zeroizes on drop), serialized straight into the hash,
+    // so no other plaintext copy is made. Field order is fixed, so equal items hash equally.
+    let mut blanked = item.clone();
+    blanked.id = String::new();
+    blanked.created_at = String::new();
+    blanked.updated_at = String::new();
+    blanked.last_used_at = None;
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, &blanked).ok()?;
+    Some(hasher.finalize().into())
+}
+
+/// The imported items not already in the vault: an item identical to a live (not trashed) item
+/// of `existing`, or to an earlier item of the same import, is left out. Only the id and the
+/// created, updated and last-used times may differ; anything else (a changed password, note,
+/// folder, URL…) makes it a different item, which is imported. Returns the items to save and
+/// how many were left out.
+pub fn skip_items_already_in_vault<'a>(imported: Vec<VaultItem>, existing: impl IntoIterator<Item = &'a VaultItem>) -> (Vec<VaultItem>, usize) {
+    let mut seen: std::collections::HashSet<[u8; 32]> =
+        existing.into_iter().filter(|i| !i.is_trashed()).filter_map(content_digest).collect();
+    let total = imported.len();
+    let kept: Vec<VaultItem> = imported.into_iter().filter(|item| content_digest(item).is_none_or(|d| seen.insert(d))).collect();
+    let skipped = total - kept.len();
+    (kept, skipped)
+}
+
+/// A TOTP cell that is either an `otpauth://` URI or a bare base32 secret.
+pub(crate) fn loose_totp(raw: &str) -> Result<crate::model::TotpConfig> {
+    if raw.starts_with("otpauth://") {
+        return crate::totp::parse_otpauth_uri(raw);
+    }
+    crate::totp::decode_base32_lenient(raw)?;
+    let secret: String = raw
+        .chars()
+        .filter(|c| !(c.is_whitespace() || *c == '=' || *c == '-' || *c == '\u{feff}'))
+        .flat_map(char::to_uppercase)
+        .collect();
+    Ok(crate::model::TotpConfig {
+        secret,
+        issuer: None,
+        account: None,
+        digits: 6,
+        period: 30,
+        algorithm: crate::model::TotpAlgorithm::Sha1,
+    })
+}
 
 pub const BACKUP_FORMAT: &str = "flarepass-backup-v1";
 

@@ -172,9 +172,11 @@ function toast(msg: string) {
   toastTimer = window.setTimeout(() => (toastEl.hidden = true), 2200);
 }
 
-async function copySecret(text: string, label = "Copied") {
+/** Copies `text`; `usedId` (the item it came from) records a use, which ranks that item first. */
+async function copySecret(text: string, label = "Copied", usedId?: string) {
   await invoke("copy_secret", { text });
   toast(label);
+  if (usedId) void invoke("mark_used", { id: usedId }).catch(() => {});
 }
 
 function closeModal() {
@@ -342,8 +344,8 @@ async function renderDetail(item: VaultItem): Promise<void> {
       pwIn.type = "text";
     });
     const rows: Array<Node | null> = [
-      formRow("Username", userIn, iconAction("copy", "Copy username", () => void copySecret(userIn.value, "Username copied"))),
-      formRow("Password", pwIn, reveal, genPw, iconAction("copy", "Copy password", () => { if (pwIn.value) void copySecret(pwIn.value, "Password copied"); })),
+      formRow("Username", userIn, iconAction("copy", "Copy username", () => void copySecret(userIn.value, "Username copied", item.id))),
+      formRow("Password", pwIn, reveal, genPw, iconAction("copy", "Copy password", () => { if (pwIn.value) void copySecret(pwIn.value, "Password copied", item.id); })),
     ];
     if (item.totp) {
       const codeEl = h("span", { class: "totp-value" });
@@ -354,7 +356,7 @@ async function renderDetail(item: VaultItem): Promise<void> {
           const tt = await invoke<TotpResponse>("get_totp", { id: item.id });
           codeEl.textContent = tt.code;
           metaEl.textContent = tt.rolled_over ? ` next ${tt.next_code}` : ` ${tt.remaining_seconds}s`;
-          copyTotp.onclick = () => void copySecret(tt.effective_code, tt.rolled_over ? "Next 2FA code copied" : "2FA code copied");
+          copyTotp.onclick = () => void copySecret(tt.effective_code, tt.rolled_over ? "Next 2FA code copied" : "2FA code copied", item.id);
         } catch {
           codeEl.textContent = "—";
         }
@@ -738,7 +740,11 @@ async function openSettingsModal() {
     return h("label", { class: "btn-secondary file-btn" }, label, input);
   };
   const importGrid = h("div", { class: "grid-2" },
-    fileBtn("Bitwarden", ".json", async (f) => { const n = await invoke<number>("import_bitwarden", { json: await f.text() }); toast(`Imported ${n} items`); await refresh(); }),
+    fileBtn("Bitwarden", ".json", async (f) => {
+      const r = await invoke<{ imported: number; skipped: number }>("import_bitwarden", { json: await f.text() });
+      toast(r.skipped > 0 ? `Imported ${r.imported} items; ${r.skipped} were already in the vault` : `Imported ${r.imported} items`);
+      await refresh();
+    }),
     fileBtn("Ente Auth", ".txt", async (f) => { toast(await invoke<string>("import_ente", { text: await f.text() })); await refresh(); }),
   );
   const backupBtn = btn("Download encrypted backup", "btn-secondary wide", async () => {
@@ -819,11 +825,11 @@ function openQuickAccessPalette() {
   const copySelected = async (target: VaultItemSummary, mode: "pw" | "user" | "totp") => {
     if (mode === "totp") {
       const t = await invoke<TotpResponse>("get_totp", { id: target.id });
-      await copySecret(t.effective_code, t.rolled_over ? `Copied next 2FA (${t.next_code})` : `Copied 2FA for ${target.title}`);
+      await copySecret(t.effective_code, t.rolled_over ? `Copied next 2FA (${t.next_code})` : `Copied 2FA for ${target.title}`, target.id);
     } else {
       const full = await invoke<VaultItem>("get_item", { id: target.id });
-      if (mode === "user" && full.username) await copySecret(full.username, `Copied username for ${full.title}`);
-      else if (full.password) await copySecret(full.password, `Copied password for ${full.title}`);
+      if (mode === "user" && full.username) await copySecret(full.username, `Copied username for ${full.title}`, full.id);
+      else if (full.password) await copySecret(full.password, `Copied password for ${full.title}`, full.id);
     }
     closeModal();
   };
@@ -867,11 +873,12 @@ window.addEventListener("keydown", (e) => {
   else if (k === "n") { e.preventDefault(); $("btn-new").click(); }
   else if (k === "l") { e.preventDefault(); $("btn-lock").click(); }
   else if (k === ",") { e.preventDefault(); void openSettingsModal(); }
-  else if (e.shiftKey && k === "c" && selectedItemCache?.password) { e.preventDefault(); void copySecret(selectedItemCache.password, "Password copied (concealed)"); }
-  else if (e.shiftKey && k === "u" && selectedItemCache?.username) { e.preventDefault(); void copySecret(selectedItemCache.username, "Username copied"); }
+  else if (e.shiftKey && k === "c" && selectedItemCache?.password) { e.preventDefault(); void copySecret(selectedItemCache.password, "Password copied (concealed)", selectedItemCache.id); }
+  else if (e.shiftKey && k === "u" && selectedItemCache?.username) { e.preventDefault(); void copySecret(selectedItemCache.username, "Username copied", selectedItemCache.id); }
   else if (e.shiftKey && k === "t" && selectedItemCache?.totp) {
     e.preventDefault();
-    void invoke<TotpResponse>("get_totp", { id: selectedItemCache.id }).then((t) => copySecret(t.effective_code, t.rolled_over ? "Next 2FA copied" : "2FA copied"));
+    const id = selectedItemCache.id;
+    void invoke<TotpResponse>("get_totp", { id }).then((t) => copySecret(t.effective_code, t.rolled_over ? "Next 2FA copied" : "2FA copied", id));
   }
 });
 

@@ -1,251 +1,129 @@
-import CryptoKit
 import Foundation
 import Testing
 @testable import FlarepassShared
 
-@Test func swiftCryptoRoundtripAndDeletedAADProtection() throws {
-    let vaultKey = SymmetricKey(size: .bits256)
-    let item = VaultItem(
-        id: "11111111-1111-4111-8111-111111111111",
-        type: .login,
-        title: "GitHub",
-        domains: ["github.com"],
-        appIds: nil,
-        username: "nick",
-        password: "super-secret-password",
-        totp: nil,
-        passkeys: nil,
-        card: nil,
-        favorite: true,
-        preferredForDomain: true,
-        tags: ["Dev"],
-        agentPolicy: .prompt,
-        notes: nil,
-        customFields: nil,
-        lastUsedAt: nil,
-        createdAt: "2026-11-29T00:00:00Z",
-        updatedAt: "2026-11-29T00:00:00Z"
-    )
+// The Swift package links flarepass-core through UniFFI. Behaviour is pinned by the Rust tests
+// and the 3-way differential oracle; these tests prove the Swift wiring.
 
-    let enc = try VaultCrypto.encryptItem(item, revision: 1, vaultKey: vaultKey, envelopeUpdatedAt: "2026-11-29T00:01:00Z")
-    let dec = try VaultCrypto.decryptEntry(enc, vaultKey: vaultKey)
-    #expect(dec == .item(item))
+private let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
-    // Flipping `deleted` flag must fail AES-GCM AAD authentication.
-    var tampered = enc
-    tampered.deleted = true
-    #expect(throws: Error.self) {
-        _ = try VaultCrypto.decryptEntry(tampered, vaultKey: vaultKey)
-    }
+/// Raw bridge call with a JSON object built from Foundation values.
+private func raw(_ request: [String: Any]) throws -> [String: Any] {
+    let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+    let out = try JSONSerialization.jsonObject(with: Data(Core.callJSON(json).utf8)) as! [String: Any]
+    guard out["ok"] as? Bool == true else { throw CoreError(description: out["error"] as? String ?? "?") }
+    return out["result"] as? [String: Any] ?? [:]
+}
+
+private func item(_ id: String, title: String, domain: String, password: String) -> [String: Any] {
+    ["id": id, "type": "login", "title": title, "domains": [domain], "username": "alice", "password": password,
+     "created_at": "2026-11-29T00:00:00Z", "updated_at": "2026-11-29T00:00:00Z"]
+}
+
+private func envelope(_ result: [String: Any]) throws -> EncryptedItem {
+    try Core.decoder.decode(EncryptedItem.self, from: JSONSerialization.data(withJSONObject: result["encrypted"]!))
 }
 
 @Test func swiftTotpMatchesRFC6238Vector() throws {
-    let cfg = TotpConfig(
-        secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-        digits: 8,
-        period: 30,
-        algorithm: .sha1
-    )
-    let res = try TotpGenerator.generate(config: cfg, unixSeconds: 59)
-    #expect(res.code == "94287082")
-    #expect(res.remainingSeconds == 1)
+    let cfg = try Core.parseOtpauthUri("otpauth://totp/GitHub:nick?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30")
+    #expect(try Core.totpNow(cfg, rolloverSeconds: 0, at: 59).code == "94287082")
+    #expect(try Core.totpNow(cfg, rolloverSeconds: 5, at: 59).effectiveCode == Core.totpNow(cfg, rolloverSeconds: 0, at: 60).code)
+    #expect(throws: CoreError.self) { _ = try Core.totpNow(TotpConfig(secret: "ßßßßßßßß"), at: 59) }
+    let parsed = try Core.parseOtpauthUri("otpauth://totp/My%20Bank:nick%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=My+Bank&algorithm=SHA-256&digits=8&period=60")
+    #expect(parsed.issuer == "My Bank" && parsed.account == "nick@example.com")
+    #expect(parsed.algorithm == .sha256 && parsed.digits == 8 && parsed.period == 60)
 }
 
 @Test func swiftDecryptsSharedGoldenVector() throws {
-    struct Golden: Decodable {
-        let master_key_b64: String
-        let expected_auth_key_b64: String
-        let wrapped_vault_key: WrappedVaultKey
-        let encrypted_item: EncryptedItem
-        let expected_title: String
-        let expected_password: String
-    }
-
-    let url = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent() // Tests/
-        .deletingLastPathComponent() // ios/
-        .deletingLastPathComponent() // Flarepass/
-        .appendingPathComponent("test-vectors/vw-v1-golden.json")
-    let data = try Data(contentsOf: url)
-    let g = try JSONDecoder().decode(Golden.self, from: data)
-
-    let masterKey = SymmetricKey(data: Data(base64Encoded: g.master_key_b64)!)
-    let (authKey, wrapKey) = VaultCrypto.splitMasterKey(masterKey)
-    let authB64 = authKey.withUnsafeBytes { Data($0).base64EncodedString() }
-    #expect(authB64 == g.expected_auth_key_b64)
-
-    let vaultKey = try VaultCrypto.unwrapVaultKey(g.wrapped_vault_key, wrapKey: wrapKey)
-    let entry = try VaultCrypto.decryptEntry(g.encrypted_item, vaultKey: vaultKey)
-    guard case let .item(item) = entry else {
-        Issue.record("Expected decrypted item")
-        return
-    }
-    #expect(item.title == g.expected_title)
-    #expect(item.password == g.expected_password)
-}
-
-@Test func swiftHistoricalRegressionsCryptoTotpDomainAndSyncClient() throws {
-    // 683217dd: unwrapVaultKey rejects unwrapped keys whose length != 32 bytes
-    let wrapKey = SymmetricKey(size: .bits256)
-    let (badNonce, badCt) = try VaultCrypto.encryptAesGcm(
-        key: wrapKey,
-        plaintext: Data(repeating: 0xab, count: 16),
-        aad: Data("vw-v1:vault-key".utf8)
+    let g = try JSONSerialization.jsonObject(with: Data(contentsOf: repo.appendingPathComponent("test-vectors/vw-v1-golden.json"))) as! [String: Any]
+    let keys = try raw(["op": "unlock_from_master", "master_key_b64": g["master_key_b64"]!, "wrapped": g["wrapped_vault_key"]!])
+    #expect(keys["auth_key_b64"] as? String == g["expected_auth_key_b64"] as? String)
+    let vault = try UnlockedVault(
+        vaultKey: Data(base64Encoded: keys["vault_key_b64"] as! String)!,
+        cached: [Core.decoder.decode(EncryptedItem.self, from: JSONSerialization.data(withJSONObject: g["encrypted_item"]!))]
     )
-    #expect(throws: VaultCryptoError.invalidCiphertext) {
-        _ = try VaultCrypto.unwrapVaultKey(
-            WrappedVaultKey(version: "vw-v1", nonceB64: badNonce, ciphertextB64: badCt),
-            wrapKey: wrapKey
-        )
-    }
-
-    // Canonical 36-char UUID enforcement + tombstone & attachment AAD binding
-    let vaultKey = SymmetricKey(size: .bits256)
-    let itemId = "11111111-1111-4111-8111-111111111111"
-    let otherItemId = "22222222-2222-4222-8222-222222222222"
-    let attId = "33333333-3333-4333-8333-333333333333"
-
-    #expect(VaultCrypto.isValidUuid(itemId))
-    #expect(!VaultCrypto.isValidUuid("11111111111141118111111111111111"))
-    #expect(!VaultCrypto.isValidUuid("{\(itemId)}"))
-
-    let tomb = try VaultCrypto.encryptTombstone(itemId: itemId, revision: 2, vaultKey: vaultKey, deletedAt: "2026-11-29T00:00:00Z")
-    let decTomb = try VaultCrypto.decryptEntry(tomb, vaultKey: vaultKey)
-    #expect(decTomb == .tombstone(Tombstone(id: itemId, deletedAt: "2026-11-29T00:00:00Z")))
-    var flipped = tomb
-    flipped.deleted = false
-    #expect(throws: Error.self) { _ = try VaultCrypto.decryptEntry(flipped, vaultKey: vaultKey) }
-
-    let payload = Data("recovery-codes-🔐".utf8)
-    let (attNonce, attCt) = try VaultCrypto.encryptAttachment(attId: attId, itemId: itemId, plaintext: payload, vaultKey: vaultKey)
-    #expect(try VaultCrypto.decryptAttachment(attId: attId, itemId: itemId, nonceB64: attNonce, ciphertextB64: attCt, vaultKey: vaultKey) == payload)
-    #expect(throws: Error.self) {
-        _ = try VaultCrypto.decryptAttachment(attId: attId, itemId: otherItemId, nonceB64: attNonce, ciphertextB64: attCt, vaultKey: vaultKey)
-    }
-
-    // 683217dd + differential fixes: TOTP CRLF/NBSP whitespace, Unicode ß/ſ rejection, UInt64.max saturating counter, + in otpauth query
-    let crlfCfg = TotpConfig(secret: "JBSW Y3DP\r\nEHPK 3PXP\u{00A0}====", digits: 6, period: 30, algorithm: .sha1)
-    let stdCfg = TotpConfig(secret: "JBSWY3DPEHPK3PXP", digits: 6, period: 30, algorithm: .sha1)
-    #expect(try TotpGenerator.generate(config: crlfCfg, unixSeconds: 59) == TotpGenerator.generate(config: stdCfg, unixSeconds: 59))
-    #expect(throws: TotpError.invalidSecret) {
-        _ = try TotpGenerator.generate(config: TotpConfig(secret: "ßßßßßßßß"), unixSeconds: 59)
-    }
-    #expect(throws: TotpError.invalidSecret) {
-        _ = try TotpGenerator.generate(config: TotpConfig(secret: "ſbswy3dpehpk3pxp"), unixSeconds: 59)
-    }
-    let maxRes = try TotpGenerator.generate(config: TotpConfig(secret: "JBSWY3DPEHPK3PXP", period: 1), unixSeconds: UInt64.max)
-    #expect(maxRes.code == maxRes.nextCode) // saturating_add(1) matches Rust, never wraps to counter 0
-
-    let parsedUri = try TotpGenerator.parseOtpauthUri("otpauth://totp/My%20Bank:nick%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=My+Bank&algorithm=SHA-256&digits=8&period=60")
-    #expect(parsedUri.issuer == "My Bank")
-    #expect(parsedUri.account == "nick@example.com")
-    #expect(parsedUri.algorithm == .sha256)
-    #expect(parsedUri.digits == 8)
-    #expect(parsedUri.period == 60)
-
-    // 11a98364: WorkerSyncClient rejects remote plaintext HTTP
-    #expect(throws: Error.self) { _ = try WorkerSyncClient(serverUrl: "http://vault.example.com") }
-    _ = try WorkerSyncClient(serverUrl: "https://vault.example.com")
-    _ = try WorkerSyncClient(serverUrl: "http://localhost:8787")
-
-    // DomainMatcher parity: IPv6 WHATWG serialization, www.com safety, StartsWith origin isolation, ReDoS guard, PSL
-    #expect(DomainMatcher.normalizeHost("https://[::ffff:192.168.1.1]:443/") == "[::ffff:c0a8:101]")
-    #expect(DomainMatcher.normalizeHost("www.com") == "www.com")
-    #expect(DomainMatcher.normalizeHost("www.localhost") == "www.localhost")
-    #expect(DomainMatcher.siteGroupKey("https://app.example.co.uk/login") == "example.co.uk")
-    #expect(DomainMatcher.siteGroupKey("https://my-worker.nick.workers.dev") == "nick.workers.dev")
-    #expect(DomainMatcher.isNeverFillUrl("http://[::1]:8080/a", neverFillDomains: ["[::1]"]) == true)
-    #expect(DomainMatcher.isNeverFillUrl("https://github.com", neverFillDomains: ["www.com"]) == false)
-    #expect(DomainMatcher.matchUriRule(UriRule(uri: "https://example.com", matchMode: .startsWith), targetUrl: "https://example.com.evil.com/") == 0)
-    #expect(DomainMatcher.matchUriRule(UriRule(uri: "(a+)+$", matchMode: .regex), targetUrl: "https://example.com/aaaa") == 0)
+    let only = try #require(vault.items.values.first)
+    #expect(only.title == g["expected_title"] as? String)
+    #expect(only.password == g["expected_password"] as? String)
 }
 
-@Test func swiftRedteamHostileServerAndSecretHygieneInvariants() throws {
-    let vaultKey = SymmetricKey(size: .bits256)
+@Test func swiftDomainsAndServerAddressesComeFromCore() throws {
+    #expect(Core.normalizeHost("https://[::ffff:192.168.1.1]:443/") == "[::ffff:c0a8:101]")
+    #expect(Core.normalizeHost("www.com") == "www.com")
+    #expect(Core.normalizeHost("androidapp://com.foo") == nil)
+    #expect(Core.siteGroupKey("https://app.example.co.uk/login") == "example.co.uk")
+    #expect(Core.siteGroupKey("https://my-worker.nick.workers.dev") == "nick.workers.dev")
+    // The current Public Suffix List (the old Swift copy grouped these under api.br).
+    #expect(Core.siteGroupKey("https://a.b.api.br") == "b.api.br")
+    #expect(Core.normalizeHostWithPort("http://192.168.1.50:8096/web") == "192.168.1.50:8096")
+    #expect(throws: WorkerSyncError.self) { _ = try WorkerSyncClient(serverUrl: "http://vault.example.com") }
+    #expect(try WorkerSyncClient(serverUrl: "vault.example.com/x").baseURL.absoluteString == "https://vault.example.com")
+    #expect(try WorkerSyncClient(serverUrl: "localhost:8787").baseURL.absoluteString == "http://localhost:8787")
+}
+
+@Test func swiftHostileServerPullsAreRejectedAtomically() throws {
+    let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+    let k = key.base64EncodedString()
     let idA = "11111111-1111-4111-8111-111111111111"
-    let idB = "22222222-2222-4222-8222-222222222222"
-    let itemA = VaultItem(
-        id: idA,
-        type: .login,
-        title: "Bank",
-        domains: ["bank.example.com"],
-        appIds: nil,
-        username: "alice",
-        password: "CANARY_IOS_PW_777",
-        totp: TotpConfig(secret: "CANARY_IOS_TOTP_SECRET"),
-        passkeys: nil,
-        card: CardDetails(cardholderName: "Alice", number: "4111222233334444", brand: "Visa", expMonth: "12", expYear: "2029", code: "999"),
-        favorite: false,
-        preferredForDomain: false,
-        tags: nil,
-        agentPolicy: .deny,
-        notes: "CANARY_IOS_NOTE_888",
-        customFields: nil,
-        lastUsedAt: nil,
-        createdAt: "2026-11-29T00:00:00Z",
-        updatedAt: "2026-11-29T00:00:00Z"
-    )
+    let encA1 = try envelope(raw(["op": "encrypt_item", "vault_key_b64": k, "item": item(idA, title: "Bank", domain: "bank.example.com", password: "CANARY"), "revision": 1, "updated_at": "2026-11-29T00:00:00Z"]))
+    let tombA2 = try envelope(raw(["op": "encrypt_tombstone", "vault_key_b64": k, "item_id": idA, "revision": 2, "deleted_at": "2026-11-29T00:01:00Z"]))
+    let vault = try UnlockedVault(vaultKey: key, cached: [])
 
-    let encA1 = try VaultCrypto.encryptItem(itemA, revision: 1, vaultKey: vaultKey, envelopeUpdatedAt: "2026-11-29T00:00:00Z")
-    let tombA2 = try VaultCrypto.encryptTombstone(itemId: idA, revision: 2, vaultKey: vaultKey, deletedAt: "2026-11-29T00:01:00Z")
-
-    // 1. Ciphertext swap across item IDs fails AAD
+    #expect(throws: CoreError.self) { try vault.applyPull(SyncPullResponse(latestSyncSeq: 2, items: [tombA2, encA1])) }
+    #expect(vault.items.isEmpty)
     var swapped = encA1
-    swapped.id = idB
-    #expect(throws: Error.self) {
-        _ = try VaultCrypto.decryptEntry(swapped, vaultKey: vaultKey)
+    swapped.id = "22222222-2222-4222-8222-222222222222"
+    #expect(throws: CoreError.self) { try vault.applyPull(SyncPullResponse(latestSyncSeq: 1, items: [swapped])) }
+
+    try vault.applyPull(SyncPullResponse(latestSyncSeq: 1, items: [encA1]))
+    #expect(try vault.logins(for: "https://bank.example.com/login").map(\.id) == [idA])
+    #expect(try vault.logins(for: "https://bank.example.com.evil.net/login").isEmpty)
+    #expect(try vault.logins(for: "http://bank.example.com/login").isEmpty) // no https → http downgrade
+    #expect(try vault.search("bank").map(\.id) == [idA])
+
+    try vault.applyPull(SyncPullResponse(latestSyncSeq: 2, items: [tombA2]))
+    #expect(vault.items.isEmpty)
+    #expect(throws: CoreError.self) { try vault.applyPull(SyncPullResponse(latestSyncSeq: 3, items: [encA1])) }
+    #expect(throws: CoreError.self) { try vault.applyPull(SyncPullResponse(latestSyncSeq: 1, items: [])) } // cursor rollback
+}
+
+/// Phase 2: iOS AutoFill fills only what flarepass-core's matcher offers.
+@Test func swiftAutoFillChoosesOnlyThroughTheCoreMatcher() throws {
+    let key = Data(repeating: 3, count: 32)
+    let k = key.base64EncodedString()
+    let victim = "33333333-3333-4333-8333-333333333333"
+    let enc = try envelope(raw(["op": "encrypt_item", "vault_key_b64": k, "item": item(victim, title: "Acme", domain: "acme-bank.com", password: "pw"), "revision": 1, "updated_at": "t"]))
+    let vault = try UnlockedVault(vaultKey: key, cached: [enc])
+
+    #expect(vault.autofillLogin(serviceIdentifiers: [("acme-bank.com", false)])?.id == victim)
+    #expect(vault.autofillLogin(serviceIdentifiers: [("https://login.acme-bank.com/x", true)])?.id == victim)
+    for attacker in [
+        ("acme-bank.com.evil-login.net", false), ("acrne-bank.com", false), ("xn--cme-bank-6ve.com", false),
+        ("аcme-bank.com", false), ("http://acme-bank.com/login", true), ("https://acme-bank.com@evil-login.net/", true),
+        ("javascript:alert(1)", true), ("", false),
+    ] {
+        #expect(vault.autofillLogin(serviceIdentifiers: [attacker]) == nil, "offered on \(attacker.0)")
     }
 
-    // 2. Intra-batch tombstone resurrection rejected atomically
-    var state = LocalVaultState()
-    #expect(throws: VaultCryptoError.self) {
-        try VaultCrypto.applyPull(SyncPullResponse(latestSyncSeq: 2, items: [tombA2, encA1]), to: &state, vaultKey: vaultKey)
+    // The AutoFill extension itself chooses only through autofillLogin: no host or domain logic of its own.
+    let source = try String(contentsOf: repo.appendingPathComponent("ios/AutoFillExtension/CredentialProviderViewController.swift"), encoding: .utf8)
+    #expect(source.contains(".autofillLogin(") && source.components(separatedBy: "completeRequest(withSelectedCredential").count == 2)
+    for forbidden in [".domains", "hasSuffix", "host", "logins(for", ".items"] {
+        #expect(!source.contains(forbidden), "AutoFill extension has its own matching: \(forbidden)")
     }
-    #expect(state.items.isEmpty)
-    #expect(state.lastSyncSeq == 0)
+}
 
-    // 3. Revision 0 rejected
-    let encRev0 = try VaultCrypto.encryptItem(itemA, revision: 0, vaultKey: vaultKey, envelopeUpdatedAt: "2026-11-29T00:00:00Z")
-    #expect(throws: VaultCryptoError.self) {
-        try VaultCrypto.applyPull(SyncPullResponse(latestSyncSeq: 1, items: [encRev0]), to: &state, vaultKey: vaultKey)
-    }
-
-    // 4. Cross-pull tombstone resurrection rejected
-    try VaultCrypto.applyPull(SyncPullResponse(latestSyncSeq: 2, items: [encA1, tombA2]), to: &state, vaultKey: vaultKey)
-    #expect(state.items.isEmpty)
-    #expect(throws: VaultCryptoError.self) {
-        try VaultCrypto.applyPull(SyncPullResponse(latestSyncSeq: 3, items: [encA1]), to: &state, vaultKey: vaultKey)
-    }
-
-    // 5. Attachment cross-item swap rejected
-    let attId = "33333333-3333-4333-8333-333333333333"
-    let (attNonce, attCt) = try VaultCrypto.encryptAttachment(
-        attId: attId,
-        itemId: idA,
-        plaintext: Data("secret-attachment".utf8),
-        vaultKey: vaultKey
-    )
-    let decAtt = try VaultCrypto.decryptAttachment(attId: attId, itemId: idA, nonceB64: attNonce, ciphertextB64: attCt, vaultKey: vaultKey)
-    #expect(decAtt == Data("secret-attachment".utf8))
-    #expect(throws: Error.self) {
-        _ = try VaultCrypto.decryptAttachment(attId: attId, itemId: idB, nonceB64: attNonce, ciphertextB64: attCt, vaultKey: vaultKey)
-    }
-
-    // 6. KDF policy floor & downgrade rejection
-    let saltB64 = Data(repeating: 0x42, count: 32).base64EncodedString()
-    let pinned = KdfParams(algorithm: "argon2id", memoryKib: 131_072, iterations: 4, parallelism: 1, saltB64: saltB64)
-    try pinned.validate()
-    let weakMem = KdfParams(algorithm: "argon2id", memoryKib: 65_535, iterations: 3, parallelism: 1, saltB64: saltB64)
-    let weakIter = KdfParams(algorithm: "argon2id", memoryKib: 65_536, iterations: 2, parallelism: 1, saltB64: saltB64)
-    let downgraded = KdfParams(algorithm: "argon2id", memoryKib: 65_536, iterations: 3, parallelism: 1, saltB64: saltB64)
-    #expect(throws: VaultCryptoError.self) { try weakMem.validate() }
-    #expect(throws: VaultCryptoError.self) { try weakIter.validate() }
-    #expect(throws: VaultCryptoError.self) { try KdfParams.assertNoDowngrade(pinned: pinned, incoming: downgraded) }
-
-    // 7. Debug description redacts all plaintext secrets
-    let dbg = String(reflecting: itemA)
-    #expect(!dbg.contains("CANARY_IOS_PW_777"))
-    #expect(!dbg.contains("CANARY_IOS_TOTP_SECRET"))
-    #expect(!dbg.contains("CANARY_IOS_NOTE_888"))
-    #expect(!dbg.contains("4111222233334444"))
+/// A use recorded on this device (iOS never writes to the server) ranks that login first.
+@Test func swiftUsesOnThisDeviceRankTheLoginFirst() throws {
+    let key = Data(repeating: 5, count: 32)
+    let k = key.base64EncodedString()
+    let a = "44444444-4444-4444-8444-444444444444", b = "55555555-5555-4555-8555-555555555555"
+    let encA = try envelope(raw(["op": "encrypt_item", "vault_key_b64": k, "item": item(a, title: "Alpha", domain: "shop.example", password: "pa"), "revision": 1, "updated_at": "t"]))
+    let encB = try envelope(raw(["op": "encrypt_item", "vault_key_b64": k, "item": item(b, title: "Beta", domain: "shop.example", password: "pb"), "revision": 1, "updated_at": "t"]))
+    let vault = try UnlockedVault(vaultKey: key, cached: [encA, encB])
+    #expect(vault.autofillLogin(serviceIdentifiers: [("shop.example", false)])?.id == a)
+    vault.noteUses([b: "2026-12-02T10:00:00.000Z", "66666666-6666-4666-8666-666666666666": "2026-12-02T10:00:00.000Z"])
+    #expect(vault.autofillLogin(serviceIdentifiers: [("shop.example", false)])?.id == b)
+    #expect(try vault.search("").map(\.id) == [b, a])
+    #expect(vault.items[b]?.lastUsedAt == nil) // ranking only, never part of the item
 }

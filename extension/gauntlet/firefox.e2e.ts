@@ -15,7 +15,7 @@ import path from "node:path";
 import { build } from "esbuild";
 import { compile } from "svelte/compiler";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createVaultKeys, encryptItem } from "../src/lib/crypto.js";
+import { createVaultKeys, encryptItem } from "./core-node.js";
 import type { EncryptedItem, KdfParams, VaultItem, WrappedVaultKey } from "../src/lib/types.js";
 
 const EXT_DIR = path.resolve(import.meta.dirname, "../dist/firefox");
@@ -236,7 +236,7 @@ describe("Flarepass Firefox/Gecko MV3 E2E gauntlet (dist/firefox)", () => {
       parallelism: 1,
       salt_b64: Buffer.from(webcrypto.getRandomValues(new Uint8Array(32))).toString("base64"),
     };
-    const created = await createVaultKeys(MASTER_PW, kdfParams);
+    const created = createVaultKeys(MASTER_PW, kdfParams);
     wrappedVaultKey = created.wrappedVaultKey;
     const now = "2026-11-29T00:00:00Z";
     const items: VaultItem[] = [
@@ -280,7 +280,7 @@ describe("Flarepass Firefox/Gecko MV3 E2E gauntlet (dist/firefox)", () => {
     ];
     initialEncryptedItems = [];
     for (const it of items) {
-      initialEncryptedItems.push(await encryptItem(created.keys.vaultKey, it, 1, now));
+      initialEncryptedItems.push(encryptItem(created.vaultKey, it, 1, now));
     }
 
     // 1. Mock Worker API on 127.0.0.1 (real /api/meta, /api/login, /api/sync, /api/items/:id)

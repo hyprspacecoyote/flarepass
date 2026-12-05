@@ -8,3 +8,11 @@ dist-release/
 .swiftpm/
 .DS_Store
 web-ext-artifacts/
+extension/src/core-wasm/
+ios/CoreFFI/
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+extension/bench/last-run.json
+fuzz/Cargo.lock

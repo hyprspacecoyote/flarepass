@@ -17,16 +17,10 @@ struct VaultRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var searchText = ""
     @State private var selectedItem: VaultItem?
-    @State private var items: [VaultItem] = []
+    @State private var vault: UnlockedVault?
 
     private var filtered: [VaultItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return items }
-        return items.filter { item in
-            item.title.lowercased().contains(q)
-                || item.domains.contains(where: { $0.lowercased().contains(q) })
-                || (item.username?.lowercased().contains(q) ?? false)
-        }
+        (try? vault?.search(searchText)) ?? []
     }
 
     var body: some View {
@@ -71,13 +65,13 @@ struct VaultRootView: View {
         .onAppear {
             let store = KeychainVaultStore()
             if let key = store.loadVaultKey() {
-                items = store.loadCachedItems(using: key)
+                vault = store.openCachedVault(using: key)
             }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 selectedItem = nil
-                items.removeAll(keepingCapacity: false)
+                vault = nil
             }
         }
     }
@@ -104,9 +98,9 @@ struct VaultDetailView: View {
                 }
                 if let totp = item.totp {
                     TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        if let live = try? TotpGenerator.generate(
-                            config: totp,
-                            unixSeconds: UInt64(max(0, context.date.timeIntervalSince1970))
+                        if let live = try? Core.totpNow(
+                            totp,
+                            at: UInt64(max(0, context.date.timeIntervalSince1970))
                         ) {
                             LabeledContent("2FA Code") {
                                 Text("\(live.code) (\(live.remainingSeconds)s)")

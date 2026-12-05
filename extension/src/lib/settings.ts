@@ -1,4 +1,4 @@
-import type { ExtensionSettings } from "./types.js";
+import type { ExtensionSettings, GeneratorHistoryEntry } from "./types.js";
 
 const SETTINGS_KEY = "vw_settings_v1";
 
@@ -19,7 +19,22 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
 
 const clamp = (v: unknown, max: number) => Math.max(0, Math.min(max, Number(v) || 0));
 
-export async function loadSettings(): Promise<ExtensionSettings> {
+let cached: Promise<ExtensionSettings> | null = null;
+// Settings are read on nearly every message; keep them in memory and drop the copy when the stored
+// value changes (from this context or any other).
+globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+  if (area === "local" && SETTINGS_KEY in changes) cached = null;
+});
+
+export function loadSettings(): Promise<ExtensionSettings> {
+  cached ??= readSettings().catch((err) => {
+    cached = null;
+    throw err;
+  });
+  return cached.then((s) => ({ ...s, never_fill_domains: [...s.never_fill_domains] }));
+}
+
+async function readSettings(): Promise<ExtensionSettings> {
   const raw = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] as Partial<ExtensionSettings> | undefined;
   return {
     ...DEFAULT_SETTINGS,
@@ -43,5 +58,25 @@ export async function saveSettings(patch: Partial<ExtensionSettings>): Promise<E
     trash_retention_days: clamp(patch.trash_retention_days ?? cur.trash_retention_days, 365),
   };
   await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+  cached = Promise.resolve(next);
   return next;
 }
+
+const HISTORY_KEY = "vw_gen_history_v1";
+
+/** Recently generated secrets, kept in session storage only (gone when the browser closes). */
+export async function loadGeneratorHistory(): Promise<GeneratorHistoryEntry[]> {
+  const list = (await chrome.storage.session.get(HISTORY_KEY))[HISTORY_KEY];
+  return Array.isArray(list) ? (list as GeneratorHistoryEntry[]) : [];
+}
+
+export async function recordGeneratorHistory(value: string, mode: "password" | "passphrase"): Promise<GeneratorHistoryEntry[]> {
+  const next: GeneratorHistoryEntry[] = [
+    { value, mode, created_at: new Date().toISOString() },
+    ...(await loadGeneratorHistory()).filter((e) => e.value !== value),
+  ].slice(0, 25);
+  await chrome.storage.session.set({ [HISTORY_KEY]: next });
+  return next;
+}
+
+export const clearGeneratorHistory = () => chrome.storage.session.remove(HISTORY_KEY);

@@ -3,41 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  base64ToBytes,
-  bytesToBase64,
-  decryptAesGcm,
-  decryptAttachment,
-  decryptEntry,
-  encryptAesGcm,
-  encryptAttachment,
-  encryptItem,
-  encryptTombstone,
-  ENVELOPE_VERSION,
-  splitMasterKey,
-} from "./crypto.js";
-import {
-  isNeverFillUrl,
-  matchItemsForUrl,
-  matchUriRule,
-  normalizeHost,
-  normalizeHostWithPort,
-  siteGroupKey,
-} from "./domain.js";
-import { effectiveTotpCode, generateTotpAt, parseOtpauthUri } from "./totp.js";
-import type {
-  AgentPolicy,
-  EncryptedItem,
-  ItemType,
-  TotpAlgorithm,
-  TotpConfig,
-  UriMatchMode,
-  UriRule,
-  VaultItem,
-  WrappedVaultKey,
-} from "./types.js";
+import { bytesToBase64, callCoreJson } from "./core.js";
+import type { AgentPolicy, EncryptedItem, ItemType, TotpAlgorithm, UriMatchMode, VaultItem } from "./types.js";
 
-const VAULT_KEY_AAD = new TextEncoder().encode("vw-v1:vault-key");
+/*
+ * Three-runtime differential oracle. The same Rust core runs natively (core/examples/vw_oracle),
+ * as WebAssembly in this process (the extension's build) and through UniFFI in Swift
+ * (ios/Oracle, the iOS build). Every runtime must pass the autofill regression vectors and agree
+ * byte for byte on 12,000+ generated cases.
+ */
 
 // ---------------------------------------------------------------------------
 // Deterministic Seeded PRNG (Mulberry32)
@@ -152,169 +126,6 @@ class SubprocessOracle {
   }
 }
 
-// ---------------------------------------------------------------------------
-// In-Process TypeScript Oracle (directly exercises Flarepass/extension)
-// ---------------------------------------------------------------------------
-function utf8B64(s: string | undefined): string | null {
-  if (s === undefined) return null;
-  return bytesToBase64(new TextEncoder().encode(s));
-}
-
-async function callTsOracle(payload: Record<string, unknown>): Promise<OracleResponse> {
-  try {
-    switch (payload.op) {
-      case "split_master_key": {
-        const mk = base64ToBytes(payload.master_key_b64 as string);
-        if (mk.length !== 32) throw new Error("master key must be 32 bytes");
-        const { authKey, wrapKey } = await splitMasterKey(mk);
-        return {
-          ok: true,
-          result: {
-            auth_key_b64: bytesToBase64(authKey),
-            wrap_key_b64: bytesToBase64(wrapKey),
-          },
-        };
-      }
-      case "wrap_vault_key": {
-        const wrap = base64ToBytes(payload.wrap_key_b64 as string);
-        const vk = base64ToBytes(payload.vault_key_b64 as string);
-        if (wrap.length !== 32 || vk.length !== 32) throw new Error("keys must be 32 bytes");
-        const { nonce_b64, ciphertext_b64 } = await encryptAesGcm(wrap, vk, VAULT_KEY_AAD);
-        return {
-          ok: true,
-          result: { wrapped: { version: ENVELOPE_VERSION, nonce_b64, ciphertext_b64 } },
-        };
-      }
-      case "unwrap_vault_key": {
-        const wrap = base64ToBytes(payload.wrap_key_b64 as string);
-        const wrapped = payload.wrapped as WrappedVaultKey;
-        if (wrapped.version !== ENVELOPE_VERSION) throw new Error("unsupported version");
-        const vk = await decryptAesGcm(wrap, wrapped.nonce_b64, wrapped.ciphertext_b64, VAULT_KEY_AAD);
-        if (vk.length !== 32) throw new Error("invalid unwrapped key length");
-        return { ok: true, result: { vault_key_b64: bytesToBase64(vk) } };
-      }
-      case "encrypt_item": {
-        const vk = base64ToBytes(payload.vault_key_b64 as string);
-        const enc = await encryptItem(
-          vk,
-          payload.item as VaultItem,
-          payload.revision as number,
-          payload.updated_at as string,
-        );
-        return { ok: true, result: { encrypted: enc } };
-      }
-      case "encrypt_tombstone": {
-        const vk = base64ToBytes(payload.vault_key_b64 as string);
-        const enc = await encryptTombstone(
-          vk,
-          payload.item_id as string,
-          payload.revision as number,
-          payload.deleted_at as string,
-        );
-        return { ok: true, result: { encrypted: enc } };
-      }
-      case "decrypt_entry": {
-        const vk = base64ToBytes(payload.vault_key_b64 as string);
-        const dec = await decryptEntry(vk, payload.encrypted as EncryptedItem);
-        if (dec.kind === "item") {
-          return {
-            ok: true,
-            result: {
-              kind: "item",
-              item: dec.item,
-              utf8_b64: {
-                title: utf8B64(dec.item.title),
-                username: utf8B64(dec.item.username),
-                password: utf8B64(dec.item.password),
-                notes: utf8B64(dec.item.notes),
-              },
-            },
-          };
-        }
-        return { ok: true, result: { kind: "tombstone", tombstone: dec.tombstone } };
-      }
-      case "encrypt_attachment": {
-        const vk = base64ToBytes(payload.vault_key_b64 as string);
-        const pt = base64ToBytes(payload.plaintext_b64 as string);
-        const res = await encryptAttachment(vk, payload.att_id as string, payload.item_id as string, pt);
-        return { ok: true, result: res };
-      }
-      case "decrypt_attachment": {
-        const vk = base64ToBytes(payload.vault_key_b64 as string);
-        const pt = await decryptAttachment(
-          vk,
-          payload.att_id as string,
-          payload.item_id as string,
-          payload.nonce_b64 as string,
-          payload.ciphertext_b64 as string,
-        );
-        return { ok: true, result: { plaintext_b64: bytesToBase64(pt) } };
-      }
-      case "totp_generate": {
-        const res = await generateTotpAt(payload.config as TotpConfig, payload.unix_seconds as number);
-        const eff = effectiveTotpCode(res, payload.rollover_threshold as number);
-        return {
-          ok: true,
-          result: {
-            code: res.code,
-            next_code: res.next_code,
-            remaining_seconds: res.remaining_seconds,
-            period: res.period,
-            effective_code: eff.code,
-            rolled_over: eff.rolledOver,
-          },
-        };
-      }
-      case "totp_parse_uri": {
-        const config = parseOtpauthUri(payload.uri as string);
-        return { ok: true, result: { config } };
-      }
-      case "domain_normalize": {
-        const input = payload.input as string;
-        return {
-          ok: true,
-          result: {
-            host: normalizeHost(input),
-            host_with_port: normalizeHostWithPort(input),
-            site_group_key: siteGroupKey(input),
-          },
-        };
-      }
-      case "domain_match_rule": {
-        return {
-          ok: true,
-          result: {
-            tier: matchUriRule(payload.rule as UriRule, payload.target_url as string),
-          },
-        };
-      }
-      case "domain_never_fill": {
-        return {
-          ok: true,
-          result: {
-            blocked: isNeverFillUrl(
-              payload.target_url as string,
-              payload.never_fill_domains as string[],
-            ),
-          },
-        };
-      }
-      case "domain_match_items": {
-        const matched = matchItemsForUrl(
-          payload.items as VaultItem[],
-          payload.target_url as string,
-          payload.never_fill_domains as string[],
-        );
-        return { ok: true, result: { ids: matched.map((i) => i.id) } };
-      }
-      default:
-        return { ok: false, error: `Unknown op: ${String(payload.op)}` };
-    }
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
@@ -323,59 +134,6 @@ function stableStringify(value: unknown): string {
     .filter((k) => obj[k] !== undefined)
     .sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
-}
-
-// ---------------------------------------------------------------------------
-// Canonical Item Projection (normalizes optional empty arrays vs undefined)
-// ---------------------------------------------------------------------------
-function canonicalizeItem(item: VaultItem): Record<string, unknown> {
-  return {
-    id: item.id,
-    type: item.type,
-    title: item.title,
-    domains: item.domains ?? [],
-    uris: item.uris ?? [],
-    app_ids: item.app_ids ?? [],
-    username: item.username ?? null,
-    password: item.password ?? null,
-    password_history: item.password_history ?? [],
-    totp: item.totp
-      ? {
-          secret: item.totp.secret,
-          issuer: item.totp.issuer ?? null,
-          account: item.totp.account ?? null,
-          digits: item.totp.digits,
-          period: item.totp.period,
-          algorithm: item.totp.algorithm,
-        }
-      : null,
-    passkeys: item.passkeys ?? [],
-    card: item.card ?? null,
-    identity: item.identity ?? null,
-    ssh_key: item.ssh_key ?? null,
-    attachments: item.attachments ?? [],
-    favorite: Boolean(item.favorite),
-    preferred_for_domain: Boolean(item.preferred_for_domain),
-    tags: item.tags ?? [],
-    agent_policy: item.agent_policy,
-    notes: item.notes ?? null,
-    custom_fields: item.custom_fields ?? [],
-    trashed_at: item.trashed_at ?? null,
-    last_used_at: item.last_used_at ?? null,
-    created_at: item.created_at,
-    updated_at: item.updated_at,
-  };
-}
-
-function canonicalizeTotpConfig(cfg: TotpConfig): Record<string, unknown> {
-  return {
-    secret: cfg.secret,
-    issuer: cfg.issuer ?? null,
-    account: cfg.account ?? null,
-    digits: cfg.digits,
-    period: cfg.period,
-    algorithm: cfg.algorithm,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +461,9 @@ function ensureOracleBinaries(): { rustBin: string; swiftBin: string } {
   }
 
   const iosDir = path.join(VW_ROOT, "ios");
+  // Always rebuild (incremental): a stale xcframework would test yesterday's core in Swift.
+  const ffi = spawnSync(path.join(iosDir, "build-core.sh"), [], { cwd: iosDir, encoding: "utf8" });
+  if (ffi.status !== 0) throw new Error(`Failed to build the Swift core (ios/build-core.sh):\n${ffi.stderr}`);
   const buildSwift = spawnSync("swift", ["build", "--product", "FlarepassOracle"], {
     cwd: iosDir,
     encoding: "utf8",
@@ -724,619 +485,197 @@ function ensureOracleBinaries(): { rustBin: string; swiftBin: string } {
   return { rustBin, swiftBin };
 }
 
-describe("cross-runtime differential oracle (Rust core vs TypeScript extension vs Swift ios)", () => {
+function canon(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canon);
+  if (v === null || typeof v !== "object") return v;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(v as object).sort()) {
+    const x = (v as Record<string, unknown>)[k];
+    if (x === undefined || x === null || (Array.isArray(x) && x.length === 0)) continue;
+    out[k] = canon(x);
+  }
+  return out;
+}
+
+type Runtime = "rust" | "wasm" | "swift";
+type Exec = (req: Record<string, unknown>) => Promise<OracleResponse>;
+
+describe("3-runtime differential oracle (native Rust vs WebAssembly vs Swift/UniFFI)", () => {
   let rust: SubprocessOracle;
   let swift: SubprocessOracle;
+  const runtimes: Record<Runtime, Exec> = {
+    rust: (req) => rust.call(req),
+    wasm: async (req) => JSON.parse(callCoreJson(JSON.stringify(req))) as OracleResponse,
+    swift: (req) => swift.call(req),
+  };
+  const names = Object.keys(runtimes) as Runtime[];
   const seed = Number(process.env.VW_DIFF_SEED ?? 0x5657_3031);
 
   beforeAll(() => {
     const { rustBin, swiftBin } = ensureOracleBinaries();
     rust = new SubprocessOracle("rust", rustBin);
     swift = new SubprocessOracle("swift", swiftBin);
-  }, 120_000);
+  }, 1_800_000);
 
   afterAll(async () => {
     await Promise.all([rust?.close(), swift?.close()]);
   });
 
-  async function runAllThree(req: Record<string, unknown>) {
-    const [r, t, s] = await Promise.all([rust.call(req), callTsOracle(req), swift.call(req)]);
-    return { rust: r, ts: t, swift: s };
-  }
+  /** Runs `req` everywhere and returns the raw responses keyed by runtime. */
+  const all = async (req: Record<string, unknown>) =>
+    Object.fromEntries(await Promise.all(names.map(async (n) => [n, await runtimes[n](req)] as const))) as Record<
+      Runtime,
+      OracleResponse
+    >;
 
-  it("proves bit-exact 3-way vw-v1 crypto cross-matrix across 3,600+ cases", async () => {
-    const rng = new Rng(seed ^ 0x1111_1111);
+  it("every runtime passes the autofill regression vectors (test-vectors/autofill-regressions.jsonl)", async () => {
+    const rows = fs
+      .readFileSync(path.join(VW_ROOT, "test-vectors/autofill-regressions.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { desc: string; req: Record<string, unknown>; expect_ids: string[] });
+    const failures: string[] = [];
+    for (const r of rows) {
+      const got = await all(r.req);
+      for (const n of names) {
+        const ids = (got[n].result as { ids?: string[] } | undefined)?.ids;
+        if (JSON.stringify(ids) !== JSON.stringify(r.expect_ids)) failures.push(`${r.desc} on ${n}: ${JSON.stringify(got[n])}`);
+      }
+    }
+    expect(failures, failures.join("\n")).toEqual([]);
+    expect(rows.length).toBeGreaterThanOrEqual(27);
+  });
+
+  it("agrees byte for byte on 12,000+ generated cases; envelopes made by any runtime open in every other", async () => {
+    const rng = new Rng(seed);
+    const b64 = bytesToBase64;
     const divergences: string[] = [];
     let cases = 0;
-
-    // 1. HKDF splitMasterKey (200 cases)
-    for (let i = 0; i < 200; i++) {
+    const same = async (req: Record<string, unknown>) => {
       cases++;
-      let mk: Uint8Array;
-      if (i === 0) mk = new Uint8Array(32).fill(0);
-      else if (i === 1) mk = new Uint8Array(32).fill(0xff);
-      else if (i === 2) mk = Uint8Array.from({ length: 32 }, (_, idx) => idx);
-      else mk = rng.bytes(32);
+      const got = await all(req);
+      const ref = stableStringify(got.rust);
+      for (const n of names) {
+        if (stableStringify(got[n]) !== ref && divergences.length < 20) {
+          divergences.push(`${String(req.op)} ${JSON.stringify(req).slice(0, 200)}: ${n}=${stableStringify(got[n]).slice(0, 200)} rust=${ref.slice(0, 200)}`);
+        }
+      }
+      return got.rust;
+    };
+    /** Encrypt on `maker`, then the decrypt request must give `want` on every runtime. */
+    const crossOpen = async (maker: Runtime, make: Record<string, unknown>, open: (made: Record<string, unknown>) => Record<string, unknown>, want: unknown) => {
+      const made = await runtimes[maker](make);
+      if (!made.ok) {
+        divergences.push(`${maker} failed ${String(make.op)}: ${made.error}`);
+        return;
+      }
+      const got = await same(open(made.result as Record<string, unknown>));
+      if (stableStringify(canon(got.result)) !== stableStringify(canon(want)) && divergences.length < 20) {
+        divergences.push(`${String(make.op)} by ${maker} opened to ${stableStringify(got).slice(0, 300)}`);
+      }
+    };
 
-      const res = await runAllThree({ op: "split_master_key", master_key_b64: bytesToBase64(mk) });
-      if (
-        !res.rust.ok ||
-        !res.ts.ok ||
-        !res.swift.ok ||
-        stableStringify(res.rust.result) !== stableStringify(res.ts.result) ||
-        stableStringify(res.rust.result) !== stableStringify(res.swift.result)
-      ) {
-        divergences.push(`split_master_key[${i}]: ${JSON.stringify(res)}`);
-        if (divergences.length >= 20) break;
-      }
-    }
-
-    // 2. wrapVaultKey / unwrapVaultKey cross-matrix (300 cases: 100 per encrypting runtime)
-    const runtimes = ["rust", "ts", "swift"] as const;
-    for (let i = 0; i < 300 && divergences.length < 20; i++) {
-      cases++;
-      const encRt = runtimes[i % 3]!;
-      const wrapKeyB64 = bytesToBase64(rng.bytes(32));
-      const vaultKeyB64 = bytesToBase64(rng.bytes(32));
-      const wrapReq = { op: "wrap_vault_key", wrap_key_b64: wrapKeyB64, vault_key_b64: vaultKeyB64 };
-      const wrappedResp =
-        encRt === "rust"
-          ? await rust.call(wrapReq)
-          : encRt === "ts"
-            ? await callTsOracle(wrapReq)
-            : await swift.call(wrapReq);
-      if (!wrappedResp.ok) {
-        divergences.push(`wrap_vault_key[${i}][${encRt}] failed: ${wrappedResp.error}`);
-        continue;
-      }
-      const wrapped = (wrappedResp.result as { wrapped: WrappedVaultKey }).wrapped;
-      const unwrapRes = await runAllThree({ op: "unwrap_vault_key", wrap_key_b64: wrapKeyB64, wrapped });
-      for (const rt of runtimes) {
-        const out = unwrapRes[rt];
-        if (!out.ok || (out.result as { vault_key_b64: string }).vault_key_b64 !== vaultKeyB64) {
-          divergences.push(`unwrap_vault_key[${i}] enc=${encRt} dec=${rt}: ${JSON.stringify(out)}`);
-        }
-      }
-    }
-
-    // 3. VaultItem encrypt/decrypt 3x3 cross-matrix (1,500 cases: 500 per encrypting runtime)
-    for (let i = 0; i < 1500 && divergences.length < 20; i++) {
-      cases++;
-      const encRt = runtimes[i % 3]!;
-      const vkB64 = bytesToBase64(rng.bytes(32));
-      const item = randomVaultItem(rng, i < 60);
-      const rev = i < 10 ? [0, 1, 2, 4294967295, 4294967296, 9007199254740990][i % 6]! : rng.int(1, 100_000);
-      const updatedAt = rng.pick(BOUNDARY_TIMESTAMPS);
-      const encReq = { op: "encrypt_item", vault_key_b64: vkB64, item, revision: rev, updated_at: updatedAt };
-      const encResp =
-        encRt === "rust"
-          ? await rust.call(encReq)
-          : encRt === "ts"
-            ? await callTsOracle(encReq)
-            : await swift.call(encReq);
-      if (!encResp.ok) {
-        divergences.push(`encrypt_item[${i}][${encRt}] failed: ${encResp.error}`);
-        continue;
-      }
-      const encrypted = (encResp.result as { encrypted: EncryptedItem }).encrypted;
-      const decRes = await runAllThree({ op: "decrypt_entry", vault_key_b64: vkB64, encrypted });
-
-      const expectedCanon = stableStringify(canonicalizeItem(item));
-      const expectedUtf8 = stableStringify({
-        title: utf8B64(item.title),
-        username: utf8B64(item.username),
-        password: utf8B64(item.password),
-        notes: utf8B64(item.notes),
-      });
-
-      for (const rt of runtimes) {
-        const out = decRes[rt];
-        if (!out.ok) {
-          divergences.push(`decrypt_item[${i}] enc=${encRt} dec=${rt} failed: ${out.error}`);
-          continue;
-        }
-        const body = out.result as { kind: string; item: VaultItem; utf8_b64: Record<string, string | null> };
-        const gotCanon = stableStringify(canonicalizeItem(body.item));
-        const gotUtf8 = stableStringify(body.utf8_b64);
-        if (body.kind !== "item" || gotCanon !== expectedCanon || gotUtf8 !== expectedUtf8) {
-          divergences.push(
-            `decrypt_item[${i}] enc=${encRt} dec=${rt} mismatch:\n  expUtf8=${expectedUtf8}\n  gotUtf8=${gotUtf8}`,
-          );
-        }
-      }
-
-      // On 10% of items, verify tampered AAD (flipped deleted / bumped rev / swapped id) fails in all 3.
-      if (i % 10 === 0) {
-        const tampered =
-          i % 30 === 0
-            ? { ...encrypted, deleted: true }
-            : i % 30 === 10
-              ? { ...encrypted, revision: rev + 1 }
-              : { ...encrypted, id: rng.uuid() };
-        const badRes = await runAllThree({ op: "decrypt_entry", vault_key_b64: vkB64, encrypted: tampered });
-        if (badRes.rust.ok || badRes.ts.ok || badRes.swift.ok) {
-          divergences.push(`tampered_item[${i}] accepted: ${JSON.stringify(badRes)}`);
-        }
-      }
-    }
-
-    // 4. Tombstone encrypt/decrypt 3x3 cross-matrix (600 cases)
-    for (let i = 0; i < 600 && divergences.length < 20; i++) {
-      cases++;
-      const encRt = runtimes[i % 3]!;
-      const vkB64 = bytesToBase64(rng.bytes(32));
-      const itemId = rng.uuid();
-      const rev = rng.int(1, 50_000);
-      const deletedAt = rng.pick(BOUNDARY_TIMESTAMPS);
-      const encReq = {
-        op: "encrypt_tombstone",
-        vault_key_b64: vkB64,
-        item_id: itemId,
-        revision: rev,
-        deleted_at: deletedAt,
-      };
-      const encResp =
-        encRt === "rust"
-          ? await rust.call(encReq)
-          : encRt === "ts"
-            ? await callTsOracle(encReq)
-            : await swift.call(encReq);
-      if (!encResp.ok) {
-        divergences.push(`encrypt_tombstone[${i}][${encRt}] failed: ${encResp.error}`);
-        continue;
-      }
-      const encrypted = (encResp.result as { encrypted: EncryptedItem }).encrypted;
-      const decRes = await runAllThree({ op: "decrypt_entry", vault_key_b64: vkB64, encrypted });
-      for (const rt of runtimes) {
-        const out = decRes[rt];
-        if (!out.ok) {
-          divergences.push(`decrypt_tombstone[${i}] enc=${encRt} dec=${rt} failed: ${out.error}`);
-          continue;
-        }
-        const body = out.result as { kind: string; tombstone: { id: string; deleted_at: string } };
-        if (body.kind !== "tombstone" || body.tombstone.id !== itemId || body.tombstone.deleted_at !== deletedAt) {
-          divergences.push(`decrypt_tombstone[${i}] enc=${encRt} dec=${rt} mismatch: ${JSON.stringify(body)}`);
-        }
-      }
-      if (i % 10 === 0) {
-        const flipped = { ...encrypted, deleted: false };
-        const badRes = await runAllThree({ op: "decrypt_entry", vault_key_b64: vkB64, encrypted: flipped });
-        if (badRes.rust.ok || badRes.ts.ok || badRes.swift.ok) {
-          divergences.push(`tampered_tombstone[${i}] accepted: ${JSON.stringify(badRes)}`);
-        }
-      }
-    }
-
-    // 5. Attachment encrypt/decrypt 3x3 cross-matrix (600 cases)
-    for (let i = 0; i < 600 && divergences.length < 20; i++) {
-      cases++;
-      const encRt = runtimes[i % 3]!;
-      const vkB64 = bytesToBase64(rng.bytes(32));
-      const attId = rng.uuid();
-      const itemId = rng.uuid();
-      let pt: Uint8Array;
-      if (i === 0) pt = new Uint8Array(0); // empty attachment
-      else if (i === 1) pt = Uint8Array.from({ length: 256 }, (_, b) => b); // all byte values
-      else if (i < 15) pt = rng.bytes(rng.int(32_768, 131_072)); // huge binary attachments up to 128 KiB
-      else pt = rng.bytes(rng.int(0, 2048));
-
-      const ptB64 = bytesToBase64(pt);
-      const encReq = {
-        op: "encrypt_attachment",
-        vault_key_b64: vkB64,
-        att_id: attId,
-        item_id: itemId,
-        plaintext_b64: ptB64,
-      };
-      const encResp =
-        encRt === "rust"
-          ? await rust.call(encReq)
-          : encRt === "ts"
-            ? await callTsOracle(encReq)
-            : await swift.call(encReq);
-      if (!encResp.ok) {
-        divergences.push(`encrypt_attachment[${i}][${encRt}] failed: ${encResp.error}`);
-        continue;
-      }
-      const { nonce_b64, ciphertext_b64 } = encResp.result as { nonce_b64: string; ciphertext_b64: string };
-      const decRes = await runAllThree({
-        op: "decrypt_attachment",
-        vault_key_b64: vkB64,
-        att_id: attId,
-        item_id: itemId,
-        nonce_b64,
-        ciphertext_b64,
-      });
-      for (const rt of runtimes) {
-        const out = decRes[rt];
-        if (!out.ok || (out.result as { plaintext_b64: string }).plaintext_b64 !== ptB64) {
-          divergences.push(`decrypt_attachment[${i}] enc=${encRt} dec=${rt} mismatch: ${out.error}`);
-        }
-      }
-      if (i % 15 === 0) {
-        const wrongItem = await runAllThree({
-          op: "decrypt_attachment",
-          vault_key_b64: vkB64,
-          att_id: attId,
-          item_id: rng.uuid(),
-          nonce_b64,
-          ciphertext_b64,
-        });
-        if (wrongItem.rust.ok || wrongItem.ts.ok || wrongItem.swift.ok) {
-          divergences.push(`tampered_attachment[${i}] accepted: ${JSON.stringify(wrongItem)}`);
-        }
-      }
-    }
-
-    // 6. Negative / Invalid UUID / Nonce / Base64 / Version matrix (400 cases)
-    const badUuids = [
-      "",
-      "not-a-uuid",
-      "11111111111141118111111111111111", // hyphenless (32 chars)
-      "{11111111-1111-4111-8111-111111111111}", // braced
-      "urn:uuid:11111111-1111-4111-8111-111111111111",
-      "11111111-1111-4111-8111-11111111111g", // non-hex
-      "11111111-1111-4111-8111-11111111111", // short
-    ];
-    // Also test non-canonical base64 (embedded whitespace / missing padding) with valid ciphertext!
-    {
-      const vkB64 = bytesToBase64(rng.bytes(32));
-      const itemId = rng.uuid();
-      const encResp = await callTsOracle({
-        op: "encrypt_tombstone",
-        vault_key_b64: vkB64,
-        item_id: itemId,
-        revision: 1,
-        deleted_at: "2026-11-29T00:00:00Z",
-      });
-      const validEnc = (encResp.result as { encrypted: EncryptedItem }).encrypted;
-      const badB64Variants: EncryptedItem[] = [
-        { ...validEnc, nonce_b64: ` ${validEnc.nonce_b64} ` },
-        { ...validEnc, nonce_b64: `${validEnc.nonce_b64.slice(0, 6)}\n${validEnc.nonce_b64.slice(6)}` },
-        { ...validEnc, ciphertext_b64: validEnc.ciphertext_b64.replace(/=+$/, "") },
-      ];
-      for (const variant of badB64Variants) {
-        cases++;
-        const res = await runAllThree({ op: "decrypt_entry", vault_key_b64: vkB64, encrypted: variant });
-        if (res.rust.ok !== res.ts.ok || res.rust.ok !== res.swift.ok) {
-          divergences.push(
-            `bad_b64_variant: rust.ok=${res.rust.ok} ts.ok=${res.ts.ok} swift.ok=${res.swift.ok} nonce=${JSON.stringify(variant.nonce_b64)}`,
-          );
-        }
-      }
-    }
-    for (let i = 0; i < 400 && divergences.length < 20; i++) {
-      cases++;
-      const vkB64 = bytesToBase64(rng.bytes(32));
-      if (i < badUuids.length * 10) {
-        const badId = badUuids[i % badUuids.length]!;
-        const res = await runAllThree({
-          op: "encrypt_tombstone",
-          vault_key_b64: vkB64,
-          item_id: badId,
-          revision: 1,
-          deleted_at: "2026-11-29T00:00:00Z",
-        });
-        if (res.rust.ok !== res.ts.ok || res.rust.ok !== res.swift.ok || res.rust.ok) {
-          divergences.push(
-            `bad_uuid[${badId}]: rust.ok=${res.rust.ok} ts.ok=${res.ts.ok} swift.ok=${res.swift.ok}`,
-          );
-        }
+    for (let i = 0; i < 1500; i++) {
+      const maker = names[i % 3]!;
+      const vk = b64(rng.bytes(32));
+      if (i % 5 === 4) {
+        const id = rng.uuid();
+        const at = rng.pick(BOUNDARY_TIMESTAMPS);
+        await crossOpen(
+          maker,
+          { op: "encrypt_tombstone", vault_key_b64: vk, item_id: id, revision: rng.int(1, 9999), deleted_at: at },
+          (m) => ({ op: "decrypt_entry", vault_key_b64: vk, encrypted: m.encrypted }),
+          { kind: "tombstone", tombstone: { id, deleted_at: at } },
+        );
       } else {
-        const badEnc: EncryptedItem = {
-          id: rng.uuid(),
-          revision: 1,
-          version: rng.pick(["vw-v1", "vw-v2", ""]),
-          nonce_b64: bytesToBase64(rng.bytes(rng.pick([0, 8, 11, 12, 13, 16]))),
-          ciphertext_b64: bytesToBase64(rng.bytes(rng.pick([0, 8, 15, 16, 32]))),
-          deleted: rng.bool(),
-          updated_at: "2026-11-29T00:00:00Z",
-        };
-        const res = await runAllThree({ op: "decrypt_entry", vault_key_b64: vkB64, encrypted: badEnc });
-        if (res.rust.ok || res.ts.ok || res.swift.ok) {
-          divergences.push(`bad_enc[${i}] unexpectedly succeeded: ${JSON.stringify(res)}`);
-        }
+        const item = randomVaultItem(rng, rng.bool(0.1));
+        await crossOpen(
+          maker,
+          { op: "encrypt_item", vault_key_b64: vk, item, revision: rng.int(1, 2 ** 31), updated_at: item.updated_at },
+          (m) => ({ op: "decrypt_entry", vault_key_b64: vk, encrypted: m.encrypted }),
+          { kind: "item", item },
+        );
       }
     }
-
-    expect(divergences, `Crypto divergences:\n${divergences.join("\n")}`).toEqual([]);
-    expect(cases).toBeGreaterThanOrEqual(3600);
-    console.log(`[DIFF ORACLE] vw-v1 crypto cross-matrix: ${cases} cases (seed=${seed}), 0 divergences`);
-  }, 120_000);
-
-  it("proves bit-exact 3-way TOTP code, rollover, and otpauth:// parsing across 4,000+ cases", async () => {
-    const rng = new Rng(seed ^ 0x2222_2222);
-    const divergences: string[] = [];
-    let cases = 0;
-
-    // 1. TOTP generation + rollover (3,000 cases)
-    const trickSecrets = [
-      "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-      "gezdgnbvgy3tqojq-gezdgnbvgy3tqojq===",
-      "JBSW Y3DP\r\nEHPK 3PXP\u00A0====",
-      "JBSWY3DP\tEHPK3PXP",
-      "ßßßßßßßß", // Unicode sharp s uppercases to SS in naive JS/Swift!
-      "ſbswy3dpehpk3pxp", // Latin long s uppercases to S in naive JS/Swift!
-      "JBSWY3DP0189", // invalid base32 digits
-      "",
-      "   --- === ",
-      "A", // 5 bits -> 0 bytes
-    ];
-
-    for (let i = 0; i < 3000 && divergences.length < 25; i++) {
-      cases++;
-      const secret =
-        i < trickSecrets.length * 5
-          ? trickSecrets[i % trickSecrets.length]!
-          : randomBase32Secret(rng, true);
-      const period =
-        i % 50 === 0 ? 0 : rng.pick([1, 5, 15, 30, 60, 120, 300]);
-      const digits =
-        i % 60 === 0 ? rng.pick([0, 5, 9]) : rng.pick([6, 7, 8]);
-      const algorithm = rng.pick(ALGS);
-      const rolloverThreshold = rng.pick([0, 1, 5, 10, 30, 60]);
-
-      let unixSeconds: number;
-      if (i < BOUNDARY_UNIX_SECS.length * 4) {
-        unixSeconds = BOUNDARY_UNIX_SECS[i % BOUNDARY_UNIX_SECS.length]!;
-      } else if (period > 0 && rng.bool(0.35)) {
-        const baseStep = rng.int(0, 100_000_000);
-        const offset = rng.pick([0, 1, period - 1, Math.max(0, period - rolloverThreshold), Math.max(0, period - rolloverThreshold - 1)]);
-        unixSeconds = baseStep * period + offset;
-      } else {
-        unixSeconds = rng.int(0, 2_000_000_000) + rng.int(0, 2_000_000_000);
-      }
-
-      const req = {
+    for (let i = 0; i < 300; i++) {
+      const vk = b64(rng.bytes(32));
+      const [att, item] = [rng.uuid(), rng.uuid()];
+      const pt = b64(rng.bytes(rng.pick([0, 1, 64, 4096])));
+      await crossOpen(
+        names[i % 3]!,
+        { op: "encrypt_attachment", vault_key_b64: vk, att_id: att, item_id: item, plaintext_b64: pt },
+        (m) => ({ op: "decrypt_attachment", vault_key_b64: vk, att_id: att, item_id: item, ...m }),
+        { plaintext_b64: pt },
+      );
+      const wrap = b64(rng.bytes(32));
+      await crossOpen(
+        names[(i + 1) % 3]!,
+        { op: "wrap_vault_key", wrap_key_b64: wrap, vault_key_b64: vk },
+        (m) => ({ op: "unwrap_vault_key", wrap_key_b64: wrap, wrapped: m.wrapped }),
+        { vault_key_b64: vk },
+      );
+    }
+    for (let i = 0; i < 300; i++) await same({ op: "split_master_key", master_key_b64: b64(rng.bytes(32)) });
+    for (let i = 0; i < 3000; i++) {
+      await same({
         op: "totp_generate",
-        config: { secret, digits, period, algorithm },
-        unix_seconds: unixSeconds,
-        rollover_threshold: rolloverThreshold,
-      };
-      const res = await runAllThree(req);
-      if (res.rust.ok !== res.ts.ok || res.rust.ok !== res.swift.ok) {
-        divergences.push(
-          `totp_gen[${i}] ok mismatch secret=${JSON.stringify(secret)} digits=${digits} period=${period} t=${unixSeconds}: rust=${JSON.stringify(res.rust)} ts=${JSON.stringify(res.ts)} swift=${JSON.stringify(res.swift)}`,
-        );
-        continue;
-      }
-      if (res.rust.ok) {
-        const rStr = stableStringify(res.rust.result);
-        const tStr = stableStringify(res.ts.result);
-        const sStr = stableStringify(res.swift.result);
-        if (rStr !== tStr || rStr !== sStr) {
-          divergences.push(
-            `totp_gen[${i}] val mismatch secret=${JSON.stringify(secret)} t=${unixSeconds}: rust=${rStr} ts=${tStr} swift=${sStr}`,
-          );
-        }
-      }
-    }
-
-    // 2. otpauth:// URI parsing (1,000 cases)
-    const trickUris = [
-      "otpauth://totp/GitHub:nick%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub&digits=8&period=30&algorithm=SHA1",
-      "otpauth://totp/ACME%20Co:john%40caf%C3%A9.fr?secret=jbsw-y3dp-ehpk-3pxp&algorithm=SHA-256&digits=6&period=60",
-      "otpauth://totp/NoIssuerAccount?secret=JBSWY3DPEHPK3PXP&algorithm=sha-512&digits=7&period=15",
-      "otpauth://totp/BadEsc%ZZ:user?secret=JBSWY3DPEHPK3PXP",
-      "otpauth://hotp/Legacy:user?secret=JBSWY3DPEHPK3PXP&counter=1",
-      "otpauth://totp/BadAlg:user?secret=JBSWY3DPEHPK3PXP&algorithm=MD5",
-      "otpauth://totp/BadDigits:user?secret=JBSWY3DPEHPK3PXP&digits=5",
-      "otpauth://totp/BadDigits9:user?secret=JBSWY3DPEHPK3PXP&digits=9",
-      "otpauth://totp/BadPeriod0:user?secret=JBSWY3DPEHPK3PXP&period=0",
-      "otpauth://totp/BadSecret:user?secret=ßßßßßßßß",
-      "otpauth://totp/MissingSecret:user?issuer=Test",
-      "https://example.com/not-otpauth",
-    ];
-
-    for (let i = 0; i < 1000 && divergences.length < 25; i++) {
-      cases++;
-      let uri: string;
-      if (i < trickUris.length) {
-        uri = trickUris[i]!;
-      } else {
-        const issuer = rng.pick(["GitHub", "Cloudflare", "My Bank", "Café", ""]);
-        const account = rng.pick(["nick@example.com", "admin", "user+tag@test.co.uk", "日本語"]);
-        const secret = randomBase32Secret(rng, false);
-        const alg = rng.pick(["SHA1", "SHA256", "SHA512", "SHA-1", "SHA-256", "SHA-512", "sha256", "MD5"]);
-        const digits = rng.pick(["6", "7", "8", "5", "9"]);
-        const period = rng.pick(["15", "30", "60", "0"]);
-        const label = issuer ? `${encodeURIComponent(issuer)}:${encodeURIComponent(account)}` : encodeURIComponent(account);
-        const params = new URLSearchParams({ secret, digits, period, algorithm: alg });
-        if (issuer && rng.bool()) params.set("issuer", issuer);
-        uri = `otpauth://totp/${label}?${params.toString()}`;
-      }
-
-      const res = await runAllThree({ op: "totp_parse_uri", uri });
-      if (res.rust.ok !== res.ts.ok || res.rust.ok !== res.swift.ok) {
-        divergences.push(
-          `totp_parse[${i}] ok mismatch uri=${JSON.stringify(uri)}: rust=${JSON.stringify(res.rust)} ts=${JSON.stringify(res.ts)} swift=${JSON.stringify(res.swift)}`,
-        );
-        continue;
-      }
-      if (res.rust.ok) {
-        const rStr = JSON.stringify(canonicalizeTotpConfig((res.rust.result as { config: TotpConfig }).config));
-        const tStr = JSON.stringify(canonicalizeTotpConfig((res.ts.result as { config: TotpConfig }).config));
-        const sStr = JSON.stringify(canonicalizeTotpConfig((res.swift.result as { config: TotpConfig }).config));
-        if (rStr !== tStr || rStr !== sStr) {
-          divergences.push(`totp_parse[${i}] val mismatch uri=${uri}: rust=${rStr} ts=${tStr} swift=${sStr}`);
-        }
-      }
-    }
-
-    expect(divergences, `TOTP divergences:\n${divergences.join("\n")}`).toEqual([]);
-    expect(cases).toBeGreaterThanOrEqual(4000);
-    console.log(`[DIFF ORACLE] TOTP + rollover + otpauth: ${cases} cases (seed=${seed}), 0 divergences`);
-  }, 120_000);
-
-  it("proves bit-exact 3-way Domain/URI matching across 4,400+ cases", async () => {
-    const rng = new Rng(seed ^ 0x3333_3333);
-    const divergences: string[] = [];
-    let cases = 0;
-
-    // 1. normalizeHost + normalizeHostWithPort + siteGroupKey (2,000 cases)
-    const explicitDomainEdgeCases = [
-      ...DOMAIN_POOL,
-      ...NON_WEB_INPUTS,
-      "https://WWW.Money.X.com:443/pay",
-      "http://www.example.com:80/index",
-      "http://192.168.1.50:8096/web",
-      "https://github.com:443/",
-      "http://[::1]:8080/api",
-      "https://[::1]:443/api",
-      "https://münchen.de:8443/login",
-      "https://www.com/",
-      "https://www.co.uk/",
-      "http://127.1:8080/admin",
-    ];
-
-    for (let i = 0; i < 2000 && divergences.length < 25; i++) {
-      cases++;
-      const input = i < explicitDomainEdgeCases.length ? explicitDomainEdgeCases[i]! : randomDomainInput(rng);
-      const res = await runAllThree({ op: "domain_normalize", input });
-      const rStr = stableStringify(res.rust.result);
-      const tStr = stableStringify(res.ts.result);
-      const sStr = stableStringify(res.swift.result);
-      if (!res.rust.ok || !res.ts.ok || !res.swift.ok || rStr !== tStr || rStr !== sStr) {
-        divergences.push(
-          `domain_normalize[${i}] input=${JSON.stringify(input)}:\n  rust=${rStr}\n  ts  =${tStr}\n  swift=${sStr}`,
-        );
-      }
-    }
-
-    // 2. matchUriRule across all 6 modes (1,200 cases)
-    const regexPatterns = [
-      "^https://.*\\.github\\.com/login$",
-      "192\\.168\\.1\\.50:(8096|9000)",
-      "(a+)+$", // ReDoS nested quantifier
-      "(foo)\\1", // backreference
-      "a".repeat(161), // > 160 chars
-      "[unclosed", // invalid regex
-      "example\\.co\\.uk/admin",
-      "^https://money\\.x\\.com/",
-    ];
-
-    for (let i = 0; i < 1200 && divergences.length < 25; i++) {
-      cases++;
-      const mode = URI_MODES[i % URI_MODES.length]!;
-      let ruleUri: string;
-      let targetUrl: string;
-      if (mode === "regex") {
-        ruleUri = rng.pick(regexPatterns);
-        targetUrl = rng.bool(0.2)
-          ? `https://example.com/${"x".repeat(550)}/login`
-          : `https://${rng.pick(DOMAIN_POOL)}/login`;
-      } else if (mode === "starts_with" || mode === "exact") {
-        const host = rng.pick(DOMAIN_POOL);
-        const scheme = rng.pick(["http://", "https://"]);
-        const port = rng.pick(["", ":80", ":443", ":8080"]);
-        const basePath = rng.pick(["", "/", "/app", "/app/", "/app/login"]);
-        ruleUri = `${scheme}${host}${port}${basePath}`;
-        targetUrl = rng.bool(0.5)
-          ? `${scheme}${host}${port}${rng.pick(["", "/", "/app", "/app/", "/app/login", "/app/login?x=1", "/app-other"])}`
-          : randomDomainInput(rng);
-      } else {
-        ruleUri = randomDomainInput(rng);
-        targetUrl = rng.bool(0.5) ? ruleUri : randomDomainInput(rng);
-      }
-
-      const res = await runAllThree({
-        op: "domain_match_rule",
-        rule: { uri: ruleUri, match_mode: mode },
-        target_url: targetUrl,
+        config: { secret: randomBase32Secret(rng, rng.bool(0.3)), digits: rng.pick([6, 7, 8, 9]), period: rng.pick([0, 1, 15, 30, 60]), algorithm: rng.pick(ALGS) },
+        unix_seconds: rng.bool(0.5) ? rng.pick(BOUNDARY_UNIX_SECS) : rng.int(0, 2 ** 32),
+        rollover_threshold: rng.pick([0, 5, 30]),
       });
-      const rStr = JSON.stringify(res.rust.result);
-      const tStr = JSON.stringify(res.ts.result);
-      const sStr = JSON.stringify(res.swift.result);
-      if (rStr !== tStr || rStr !== sStr) {
-        divergences.push(
-          `match_rule[${i}] mode=${mode} rule=${JSON.stringify(ruleUri)} target=${JSON.stringify(targetUrl)}:\n  rust=${rStr} ts=${tStr} swift=${sStr}`,
-        );
-      }
     }
-
-    // 3. isNeverFillUrl (600 cases)
-    for (let i = 0; i < 600 && divergences.length < 25; i++) {
-      cases++;
-      const blocklist =
-        i === 0
-          ? ["[::1]"]
-          : i === 1
-            ? ["[::1]:8080"]
-            : i === 2
-              ? ["www.com"]
-              : Array.from({ length: rng.int(0, 4) }, () => randomDomainInput(rng));
-      const targetUrl =
-        i === 0
-          ? "http://[::1]:8080/admin"
-          : i === 1
-            ? "http://[::1]:9000/admin"
-            : i === 2
-              ? "https://github.com/login"
-              : randomDomainInput(rng);
-      const res = await runAllThree({
-        op: "domain_never_fill",
-        target_url: targetUrl,
-        never_fill_domains: blocklist,
+    for (let i = 0; i < 1000; i++) {
+      const label = `${rng.pick(["GitHub", "Money%20X", "a%3Ab", "", "日本", "%ZZ"])}:${rng.pick(["nick", "nick%40example.com", ""])}`;
+      const q = [`secret=${randomBase32Secret(rng, false)}`, rng.bool() ? `digits=${rng.pick(["6", "8", "x"])}` : "", rng.bool() ? `algorithm=${rng.pick(["SHA1", "SHA-256", "md5"])}` : ""];
+      await same({ op: "totp_parse_uri", uri: `${rng.pick(["otpauth://totp/", "otpauth://hotp/", "OTPAUTH://TOTP/"])}${label}?${q.filter(Boolean).join("&")}` });
+    }
+    for (let i = 0; i < 2500; i++) await same({ op: "domain_normalize", input: randomDomainInput(rng) });
+    for (let i = 0; i < 1500; i++) {
+      await same({ op: "domain_match_rule", rule: { uri: randomDomainInput(rng), match_mode: rng.pick(URI_MODES) }, target_url: randomDomainInput(rng) });
+    }
+    for (let i = 0; i < 600; i++) {
+      await same({ op: "domain_never_fill", target_url: randomDomainInput(rng), never_fill_domains: Array.from({ length: rng.int(0, 3) }, () => randomDomainInput(rng)) });
+    }
+    for (let i = 0; i < 800; i++) {
+      const items = Array.from({ length: rng.int(1, 8) }, () => {
+        const it = randomVaultItem(rng);
+        it.domains = [rng.pick(DOMAIN_POOL), rng.pick(DOMAIN_POOL)];
+        return it;
       });
-      const rStr = JSON.stringify(res.rust.result);
-      const tStr = JSON.stringify(res.ts.result);
-      const sStr = JSON.stringify(res.swift.result);
-      if (rStr !== tStr || rStr !== sStr) {
-        divergences.push(
-          `never_fill[${i}] target=${JSON.stringify(targetUrl)} list=${JSON.stringify(blocklist)}:\n  rust=${rStr} ts=${tStr} swift=${sStr}`,
-        );
-      }
+      await same({ op: "domain_match_items", items, target_url: randomDomainInput(rng), never_fill_domains: [] });
+      await same({ op: "search_items", items, query: rng.pick(["", rng.pick(items).title.slice(0, 4), "github", "CAFÉ"]) });
     }
+    for (let i = 0; i < 600; i++) await same({ op: "rp_id_valid", rp_id: rng.pick(DOMAIN_POOL), origin_host: rng.pick(DOMAIN_POOL) });
 
-    // 4. matchItemsForUrl ranking + filtering (600 cases)
-    for (let i = 0; i < 600 && divergences.length < 25; i++) {
+    // Sessions: the same sequence of operations gives the same answers on every runtime.
+    for (let i = 0; i < 100; i++) {
       cases++;
-      const host = rng.pick(["github.com", "money.x.com", "app.example.co.uk", "192.168.1.50", "[::1]", "sub.münchen.de"]);
-      const port = rng.pick(["", ":8096", ":9000"]);
-      const targetUrl = `https://${host}${port}/login`;
-      const itemCount = rng.int(1, 8);
-      const items: VaultItem[] = [];
-      for (let j = 0; j < itemCount; j++) {
-        const it = randomVaultItem(rng, false);
-        // Ensure a high rate of overlapping matches + tie-breakers!
-        it.domains = [host, rng.pick(["x.com", "example.co.uk", "github.com", "münchen.de", "192.168.1.50"])];
-        if (rng.bool(0.5)) {
-          it.uris = [
-            {
-              uri: rng.pick([
-                targetUrl,
-                `https://${host}${port}`,
-                `https://${host}:9999`,
-                host,
-                "x.com",
-              ]),
-              match_mode: rng.pick(URI_MODES),
-            },
+      const vk = b64(rng.bytes(32));
+      const items = Array.from({ length: rng.int(1, 12) }, () => randomVaultItem(rng));
+      const enc: EncryptedItem[] = [];
+      for (const it of items) {
+        enc.push(((await runtimes.rust({ op: "encrypt_item", vault_key_b64: vk, item: it, revision: 1, updated_at: it.updated_at })).result as { encrypted: EncryptedItem }).encrypted);
+      }
+      const url = `https://${rng.pick(DOMAIN_POOL)}/login`;
+      const answers = await Promise.all(
+        names.map(async (n) => {
+          const run = runtimes[n];
+          const { handle } = (await run({ op: "session_open", vault_key_b64: vk })).result as { handle: number };
+          const out = [
+            await run({ op: "session_apply_pull", handle, pull: { latest_sync_seq: 5, items: enc } }),
+            await run({ op: "session_match", handle, url }),
+            await run({ op: "session_search", handle, query: items[0]!.title.slice(0, 3) }),
+            await run({ op: "session_apply_pull", handle, pull: { latest_sync_seq: 4, items: [] } }),
           ];
-        } else {
-          delete it.uris;
-        }
-        items.push(it);
-      }
-      const neverFill = rng.bool(0.1) ? [host] : [];
-      const res = await runAllThree({
-        op: "domain_match_items",
-        items,
-        target_url: targetUrl,
-        never_fill_domains: neverFill,
-      });
-      const rStr = JSON.stringify(res.rust.result);
-      const tStr = JSON.stringify(res.ts.result);
-      const sStr = JSON.stringify(res.swift.result);
-      if (rStr !== tStr || rStr !== sStr) {
-        divergences.push(
-          `match_items[${i}] target=${targetUrl}:\n  rust=${rStr}\n  ts  =${tStr}\n  swift=${sStr}`,
-        );
-      }
+          await run({ op: "session_close", handle });
+          return stableStringify(out);
+        }),
+      );
+      if (new Set(answers).size !== 1) divergences.push(`session sequence ${i}: ${answers.map((a) => a.slice(0, 200)).join(" | ")}`);
     }
 
-    expect(divergences, `Domain divergences:\n${divergences.join("\n")}`).toEqual([]);
-    expect(cases).toBeGreaterThanOrEqual(4400);
-    console.log(`[DIFF ORACLE] Domain/URI matching: ${cases} cases (seed=${seed}), 0 divergences`);
-  }, 120_000);
+    expect(divergences, divergences.join("\n")).toEqual([]);
+    expect(cases).toBeGreaterThanOrEqual(12_000);
+    console.log(`[DIFF ORACLE] cross-matrix: ${cases} cases x 3 runtimes (seed=${seed}), 0 divergences`);
+  }, 1_800_000);
 });

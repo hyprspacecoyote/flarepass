@@ -3,7 +3,7 @@ use regex::RegexBuilder;
 use url::Url;
 
 use crate::error::{Result, VaultError};
-use crate::model::{UriMatchMode, UriRule, VaultItem};
+use crate::model::{UriMatchMode, UriRule, VaultItem, title_sort_key};
 
 const MAX_REGEX_LEN: usize = 160;
 const MAX_REGEX_TARGET_CHARS: usize = 512;
@@ -12,20 +12,23 @@ const MAX_REGEX_TARGET_CHARS: usize = 512;
 /// or `http://localhost` / `http://127.0.0.1` for local dev). Rejects plaintext HTTP to remote hosts.
 pub fn normalize_server_origin(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::Input("Enter your Flarepass server address".into()));
+    }
     // Accept a bare host ("flarepass.you.workers.dev") as well as a full URL with any path.
     // A bare localhost address means a local dev server, which only speaks plain http.
     let bare_host = trimmed.split(['/', ':']).next().unwrap_or("").to_ascii_lowercase();
     let default_scheme = if bare_host == "localhost" || bare_host == "127.0.0.1" { "http" } else { "https" };
     let with_scheme = if trimmed.contains("://") { trimmed.to_string() } else { format!("{default_scheme}://{trimmed}") };
     let parsed = Url::parse(&with_scheme)
-        .map_err(|e| VaultError::Import(format!("invalid server URL: {e}")))?;
+        .map_err(|_| VaultError::Input(format!("\"{trimmed}\" is not a server address")))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| VaultError::Import("server URL missing host".into()))?;
+        .ok_or_else(|| VaultError::Input(format!("\"{trimmed}\" is not a server address")))?;
     let is_local = host == "localhost" || host == "127.0.0.1";
     if parsed.scheme() != "https" && !(is_local && parsed.scheme() == "http") {
-        return Err(VaultError::Import(
-            "server URL must use https:// (http:// is only allowed for localhost/127.0.0.1)".into(),
+        return Err(VaultError::Input(
+            "Server URL must use HTTPS (or http://localhost for local development)".into(),
         ));
     }
     Ok(parsed.origin().ascii_serialization())
@@ -62,15 +65,24 @@ fn parse_web_url(input: &str) -> Option<Url> {
     }
 }
 
-/// Strips a single leading `www.` ONLY when the remainder still contains a dot
-/// (prevents collapsing `www.com` -> `com`, `www.ck` -> `ck`, or `www.localhost` -> `localhost`).
+/// Strips one leading `www.` when it is just a label inside a site: the host's registrable
+/// domain (by the Public Suffix List) must be shorter than the host. So `www.github.com` ->
+/// `github.com`, but `www.github.io`, `www.co.uk`, `www.com` and `www.localhost` stay as they
+/// are: there `www` is itself the registrable label, owned by someone other than the suffix.
 fn strip_leading_www(host: &str) -> &str {
-    if let Some(rest) = host.strip_prefix("www.") {
-        if rest.contains('.') {
-            return rest;
-        }
+    match host.strip_prefix("www.") {
+        Some(rest) if psl::domain_str(host).is_some_and(|site| site.len() < host.len()) => rest,
+        _ => host,
     }
-    host
+}
+
+/// eTLD+1 of an already-normalized host; the host itself for IPs, `localhost` and bare suffixes.
+fn group_of_host(host: &str) -> String {
+    let unbracketed = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if host == "localhost" || unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    psl::domain_str(host).unwrap_or(host).to_string()
 }
 
 fn has_explicit_port(normalized_host_with_port: &str) -> bool {
@@ -116,19 +128,40 @@ pub fn normalize_host(input: &str) -> Option<String> {
 /// Computes the grouping key (eTLD+1) for a URL or hostname using the Public Suffix List.
 /// Falls back to the normalized host for IPs, `localhost`, or private/bare suffixes.
 pub fn site_group_key(input: &str) -> Option<String> {
-    let host = normalize_host(input)?;
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&host);
-    if host == "localhost" || unbracketed.parse::<std::net::IpAddr>().is_ok() {
-        return Some(host);
-    }
+    normalize_host(input).map(|host| group_of_host(&host))
+}
 
-    match psl::domain_str(&host) {
-        Some(registrable) => Some(registrable.to_string()),
-        None => Some(host),
+/// WebAuthn §5.1.3 relying-party check: `rp_id` must be a registrable domain (not a bare
+/// public suffix such as `co.uk` or `github.io`) equal to, or a parent of, `origin_host`.
+/// `localhost` and IP origins only accept an exactly equal `rp_id`.
+pub fn is_valid_rp_id_for_origin(rp_id: &str, origin_host: &str) -> bool {
+    if rp_id.is_empty() || origin_host.is_empty() {
+        return false;
     }
+    if rp_id.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\' | ':' | '\0'..='\u{1f}'))
+        || rp_id.starts_with('.')
+        || rp_id.ends_with("..")
+    {
+        return false;
+    }
+    let canon = |raw: &str| -> Option<String> {
+        let url = Url::parse(&format!("https://{raw}")).ok()?;
+        Some(url.host_str()?.to_ascii_lowercase().trim_end_matches('.').to_string())
+    };
+    let (Some(rp), Some(host)) = (canon(rp_id), canon(origin_host)) else {
+        return false;
+    };
+    if rp.is_empty() || host.is_empty() || rp.starts_with('.') || host.starts_with('.') {
+        return false;
+    }
+    let unbracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(&host);
+    if host == "localhost" || unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return rp == host;
+    }
+    if psl::domain_str(&rp).is_none() {
+        return false;
+    }
+    rp == host || host.ends_with(&format!(".{rp}"))
 }
 
 /// Normalizes a URL or host:port while preserving explicit non-default ports
@@ -188,6 +221,12 @@ pub fn match_uri_rule(rule: &UriRule, target_url: &str) -> Option<u8> {
     if raw.is_empty() {
         return None;
     }
+    // Every mode: only web pages, and no plain-http page unless the rule itself says http://
+    // (or the page is on loopback / a private LAN). Regex and exact rules included.
+    let target_host = normalize_host(target_url)?;
+    if !is_scheme_compatible(raw, target_url, &target_host) {
+        return None;
+    }
     match rule.match_mode {
         UriMatchMode::Never => None,
         UriMatchMode::Exact => {
@@ -231,10 +270,6 @@ pub fn match_uri_rule(rule: &UriRule, target_url: &str) -> Option<u8> {
             }
         }
         UriMatchMode::Host => {
-            let target_host = normalize_host(target_url)?;
-            if !is_scheme_compatible(raw, target_url, &target_host) {
-                return None;
-            }
             let rule_hp = normalize_host_with_port(raw)?;
             let target_hp = normalize_host_with_port(target_url)?;
             if rule_hp == target_hp {
@@ -245,15 +280,13 @@ pub fn match_uri_rule(rule: &UriRule, target_url: &str) -> Option<u8> {
         }
         UriMatchMode::BaseDomain => {
             let rule_host = normalize_host(raw)?;
-            let target_host = normalize_host(target_url)?;
-            if !is_scheme_compatible(raw, target_url, &target_host) {
-                return None;
-            }
             if rule_host == target_host {
                 Some(2)
             } else {
-                let target_group = site_group_key(&target_host)?;
-                let rule_group = site_group_key(&rule_host)?;
+                // Groups come from the normalized hosts directly: normalizing twice would strip a
+                // second `www.` and cross into another registrable domain.
+                let target_group = group_of_host(&target_host);
+                let rule_group = group_of_host(&rule_host);
                 if rule_group == target_group {
                     Some(1)
                 } else {
@@ -306,7 +339,7 @@ pub fn group_items_by_site<'a>(items: &'a [VaultItem]) -> BTreeMap<String, Vec<&
                 .cmp(&a.preferred_for_domain)
                 .then_with(|| b.favorite.cmp(&a.favorite))
                 .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| title_sort_key(&a.title).cmp(&title_sort_key(&b.title)))
         });
     }
 
@@ -317,9 +350,20 @@ pub fn group_items_by_site<'a>(items: &'a [VaultItem]) -> BTreeMap<String, Vec<&
 /// honoring per-URI match modes (`exact`, `starts_with`, `regex`, `host` w/ port, `base_domain`, `never`)
 /// and the global never-fill blocklist.
 pub fn match_items_for_url_with_rules<'a>(
-    items: &'a [VaultItem],
+    items: impl IntoIterator<Item = &'a VaultItem>,
     target_url: &str,
     never_fill_domains: &[String],
+) -> Vec<&'a VaultItem> {
+    match_items_for_url_ranked(items, target_url, never_fill_domains, |i| i.last_used_at.clone())
+}
+
+/// [`match_items_for_url_with_rules`], ranking recent use by `last_used` (the session adds the
+/// uses recorded on the device). Which items match never depends on it, only their order.
+pub fn match_items_for_url_ranked<'a>(
+    items: impl IntoIterator<Item = &'a VaultItem>,
+    target_url: &str,
+    never_fill_domains: &[String],
+    last_used: impl Fn(&VaultItem) -> Option<String>,
 ) -> Vec<&'a VaultItem> {
     if is_never_fill_url(target_url, never_fill_domains) {
         return Vec::new();
@@ -327,10 +371,10 @@ pub fn match_items_for_url_with_rules<'a>(
     let Some(target_host) = normalize_host(target_url) else {
         return Vec::new();
     };
-    let target_group = site_group_key(&target_host);
+    let target_group = Some(group_of_host(&target_host));
 
-    let mut scored: Vec<(u8, &'a VaultItem)> = items
-        .iter()
+    let scored: Vec<(u8, &'a VaultItem)> = items
+        .into_iter()
         .filter(|item| !item.is_trashed())
         .filter_map(|item| {
             let mut best_tier: u8 = 0;
@@ -351,7 +395,7 @@ pub fn match_items_for_url_with_rules<'a>(
                     };
                     if h == target_host {
                         best_tier = best_tier.max(2);
-                    } else if target_group.is_some() && site_group_key(&h) == target_group {
+                    } else if target_group.as_deref() == Some(group_of_host(&h).as_str()) {
                         best_tier = best_tier.max(1);
                     }
                 }
@@ -365,22 +409,18 @@ pub fn match_items_for_url_with_rules<'a>(
         })
         .collect();
 
-    scored.sort_by(|(tier_a, a), (tier_b, b)| {
+    let mut ranked: Vec<(u8, Option<String>, &'a VaultItem)> = scored.into_iter().map(|(tier, item)| (tier, last_used(item), item)).collect();
+    ranked.sort_by(|(tier_a, used_a, a), (tier_b, used_b, b)| {
         tier_b
             .cmp(tier_a)
             .then_with(|| b.preferred_for_domain.cmp(&a.preferred_for_domain))
             .then_with(|| b.favorite.cmp(&a.favorite))
-            .then_with(|| {
-                b.last_used_at
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(a.last_used_at.as_deref().unwrap_or(""))
-            })
+            .then_with(|| used_b.as_deref().unwrap_or("").cmp(used_a.as_deref().unwrap_or("")))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    scored.into_iter().map(|(_, item)| item).collect()
+    ranked.into_iter().map(|(_, _, item)| item).collect()
 }
 
 /// Finds and ranks all matching vault items for a target browser URL (no global never-fill list).

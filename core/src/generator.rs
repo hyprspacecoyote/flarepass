@@ -12,6 +12,18 @@ const DIGITS: &[u8] = b"0123456789";
 const DIGITS_UNAMBIGUOUS: &[u8] = b"23456789";
 const SYMBOLS: &[u8] = b"!@#$%^&*()-_=+[]{}|;:,.<>?";
 
+/// zxcvbn score of a generated value. The browser build skips it: zxcvbn's dictionaries
+/// would add ~3 MB to the extension, and the extension never shows a generator score.
+#[cfg(not(target_arch = "wasm32"))]
+fn strength_score(value: &str) -> u8 {
+    u8::from(zxcvbn::zxcvbn(value, &[]).score())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn strength_score(_value: &str) -> u8 {
+    0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordGeneratorOptions {
     #[serde(default = "default_pw_length")]
@@ -221,7 +233,7 @@ pub fn generate_password(opts: &PasswordGeneratorOptions) -> Result<GeneratedSec
 
     let value: String = required.into_iter().collect();
     let entropy_bits = (length as f64) * (pool.len() as f64).log2();
-    let score = u8::from(zxcvbn::zxcvbn(&value, &[]).score());
+    let score = strength_score(&value);
 
     Ok(GeneratedSecret {
         value,
@@ -260,7 +272,7 @@ pub fn generate_passphrase(opts: &PassphraseGeneratorOptions) -> Result<Generate
     if opts.include_number {
         entropy_bits += (10.0 * word_count as f64).log2();
     }
-    let score = u8::from(zxcvbn::zxcvbn(&value, &[]).score());
+    let score = strength_score(&value);
 
     Ok(GeneratedSecret {
         value,

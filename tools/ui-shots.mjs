@@ -79,6 +79,30 @@ const SAMPLE = () => {
   ];
 };
 
+/** The sample items as a Bitwarden export, the way the extension imports them. */
+const toBitwardenJson = (items) => {
+  const folders = [...new Set(items.flatMap((i) => i.tags))].map((name, n) => ({ id: `f${n}`, name }));
+  const match = { host: 1, starts_with: 2, exact: 3 };
+  return JSON.stringify({
+    encrypted: false,
+    folders,
+    items: items.map((i) => ({
+      type: 1,
+      name: i.title,
+      favorite: i.favorite,
+      folderId: folders.find((f) => i.tags.includes(f.name))?.id ?? null,
+      login: {
+        username: i.username,
+        password: i.password,
+        totp: i.totp?.secret ?? null,
+        uris: i.uris.length
+          ? i.uris.map((u) => ({ uri: u.uri, match: match[u.match_mode] ?? null }))
+          : i.domains.map((d) => ({ uri: `https://${d}` })),
+      },
+    })),
+  });
+};
+
 // ---------- Extension screens (shared by every browser) ----------
 // `page` needs: goto(url), eval(fn, arg) running in the popup, click(sel), hover(sel), shot(name), setScheme(s)
 async function extensionScreens(page, name) {
@@ -87,7 +111,16 @@ async function extensionScreens(page, name) {
   if (!meta.initialized) {
     const r = await send({ type: "INIT_VAULT", serverUrl: SERVER, setupToken: "", masterPassword: MASTER });
     if (!r?.ok) throw new Error(`init failed: ${JSON.stringify(r)}`);
-    for (const item of SAMPLE()) await send({ type: "SAVE_ITEM", item });
+    const sample = SAMPLE();
+    const imported = await send({ type: "IMPORT_BITWARDEN", json: toBitwardenJson(sample) });
+    if (!imported?.ok || imported.imported !== sample.length) throw new Error(`seeding failed: ${JSON.stringify(imported)}`);
+    // Bitwarden exports have no icons; set them afterwards.
+    const { results } = await send({ type: "QUERY_ITEMS", query: "" });
+    for (const item of sample.filter((i) => i.icon)) {
+      const id = results.find((r) => r.title === item.title)?.id;
+      const r = id && await send({ type: "UPDATE_ITEM_META", id, icon: item.icon });
+      if (!r?.ok) throw new Error(`setting the icon of ${item.title} failed: ${JSON.stringify(r)}`);
+    }
   } else {
     const r = await send({ type: "UNLOCK", serverUrl: SERVER, masterPassword: MASTER });
     if (!r?.ok) throw new Error(`unlock failed: ${JSON.stringify(r)}`);

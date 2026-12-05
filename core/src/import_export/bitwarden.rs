@@ -16,6 +16,15 @@ pub struct BitwardenImportReport {
     pub warnings: Vec<String>,
 }
 
+fn untitled() -> String {
+    "Untitled".to_string()
+}
+
+/// Bitwarden writes `"name": null` for some item types; treat it like a missing name.
+fn null_as_untitled<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(untitled))
+}
+
 #[derive(Debug, Deserialize)]
 struct BwExport {
     #[serde(default)]
@@ -35,10 +44,9 @@ struct BwFolder {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BwItem {
-    #[serde(default)]
-    id: Option<String>,
     #[serde(rename = "type")]
     item_type: u8,
+    #[serde(default = "untitled", deserialize_with = "null_as_untitled")]
     name: String,
     #[serde(default)]
     notes: Option<String>,
@@ -353,11 +361,9 @@ pub fn import_bitwarden_json(json_str: &str, now_iso: &str) -> Result<BitwardenI
             })
             .collect();
 
-        // Ensure item ID is a valid UUID (generate fresh UUID if Bitwarden export lacks one or uses non-UUID).
-        let id = raw
-            .id
-            .filter(|s| Uuid::parse_str(s).is_ok())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        // Always a fresh id: reusing the export's would make a second import of the same export
+        // overwrite the items it created (and fail on an id deleted for good since).
+        let id = Uuid::new_v4().to_string();
 
         items.push(VaultItem {
             id,

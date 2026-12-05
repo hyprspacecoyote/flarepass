@@ -130,10 +130,8 @@ function setFilter(f: string) {
   try { localStorage.setItem(FILTER_KEY, f); } catch { /* per-viewer convenience only */ }
   void refreshItems();
 }
-function renderFilterRow(items: ItemSummary[]) {
-  const counts = new Map<string, number>();
-  for (const i of items) counts.set(i.group, (counts.get(i.group) ?? 0) + 1);
-  const favCount = items.filter((i) => i.favorite).length;
+function renderFilterRow(groupCounts: Record<string, number>, favCount: number, total: number) {
+  const counts = new Map(Object.entries(groupCounts));
   const groups = [...counts.keys()].sort((a, b) =>
     a === "Other" ? 1 : b === "Other" ? -1 : (counts.get(b)! - counts.get(a)!) || a.localeCompare(b));
   if (activeFilter !== "all" && !(activeFilter === "fav" ? favCount : counts.has(activeFilter))) activeFilter = "all";
@@ -151,7 +149,7 @@ function renderFilterRow(items: ItemSummary[]) {
   if (favCount) chips.push(chipFor("fav", "★ Favorites", favCount));
   for (const g of groups) chips.push(chipFor(g, g, counts.get(g)));
   $("filter-row").replaceChildren(...chips);
-  $("filter-row").hidden = items.length === 0;
+  $("filter-row").hidden = total === 0;
   chips.find((c) => c.classList.contains("active"))?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
@@ -231,38 +229,79 @@ $("item-new-folder").addEventListener("keydown", (e) => { if (e.key === "Enter")
 $("btn-item-back").onclick = () => { showTab("vault"); void refreshItems(); };
 
 let renderGeneration = 0;
-async function refreshItems() {
+interface ItemPage {
+  ok: boolean;
+  error?: string;
+  /** The vault changed since the first page: the list must be drawn again. */
+  stale?: boolean;
+  version: number;
+  matched: ItemSummary[];
+  favorites: ItemSummary[];
+  results: ItemSummary[];
+  total: number;
+  groups: Record<string, number>;
+  favCount: number;
+}
+/** About two screens of rows: drawn before anything else so the list is usable at once. */
+const FIRST_PAGE = 24;
+const NEXT_PAGE = 60;
+const queryItems = (offset: number, limit: number, version?: number) =>
+  sendBg<ItemPage>({
+    type: "QUERY_ITEMS",
+    url: currentTabUrl,
+    query: $<HTMLInputElement>("input-search").value,
+    filter: activeFilter,
+    offset,
+    limit,
+    version,
+  });
+
+/** Draws the vault list from the first page; `first` lets init() start the query before STATUS returns. */
+async function refreshItems(first?: Promise<ItemPage>) {
   const gen = ++renderGeneration;
   const query = $<HTMLInputElement>("input-search").value;
-  const res = await sendBg<{ ok: boolean; matched: ItemSummary[]; results: ItemSummary[] }>({ type: "QUERY_ITEMS", url: currentTabUrl, query });
+  let res = await (first ?? queryItems(0, FIRST_PAGE));
   if (!res.ok || gen !== renderGeneration) return; // a newer search is already on its way
+  const requested = activeFilter;
+  renderFilterRow(res.groups, res.favCount, Object.values(res.groups).reduce((a, b) => a + b, 0));
+  if (activeFilter !== requested) {
+    res = await queryItems(0, FIRST_PAGE); // the filter's group is gone; renderFilterRow fell back to All
+    if (!res.ok || gen !== renderGeneration) return;
+  }
   const matchedIds = new Set(res.matched.map((i) => i.id));
-  const all = res.results;
-  renderFilterRow(all);
   const isAll = activeFilter === "all";
-  const shownItems = isAll ? all : activeFilter === "fav" ? all.filter((i) => i.favorite) : all.filter((i) => i.group === activeFilter);
   const showMatched = res.matched.length > 0 && !query && isAll;
   $("section-matched").hidden = !showMatched;
   $("list-matched").replaceChildren(...(showMatched ? res.matched.map((i) => renderItemCard(i, "match")) : []));
   const fillModeFor = (i: ItemSummary): "match" | "force" | "none" =>
     !currentTabUrl ? "none" : matchedIds.has(i.id) || i.type === "card" || i.type === "identity" ? "match" : "force";
-  const favs = isAll && !query ? all.filter((i) => i.favorite) : [];
-  $("section-favorites").hidden = favs.length === 0;
-  $("list-favorites").replaceChildren(...favs.map((i) => renderItemCard(i, fillModeFor(i))));
+  $("section-favorites").hidden = res.favorites.length === 0;
+  $("list-favorites").replaceChildren(...res.favorites.map((i) => renderItemCard(i, fillModeFor(i))));
   $("all-label").textContent = isAll ? "All" : activeFilter === "fav" ? "Favorites" : activeFilter;
-  res.results = shownItems;
   const list = $("list-all");
   if (!res.results.length) {
     list.replaceChildren(el("p", "empty-state", query ? "No matches" : "No logins yet"));
     return;
   }
-  // Draw the first screenful now and the rest in chunks, so big vaults open instantly.
-  list.replaceChildren(...res.results.slice(0, 60).map((i) => renderItemCard(i, fillModeFor(i))));
-  for (let start = 60; start < res.results.length; start += 250) {
-    await new Promise(requestAnimationFrame);
+  // Draw the first screens now; fetch more rows only as the user scrolls toward the end.
+  list.replaceChildren(...res.results.map((i) => renderItemCard(i, fillModeFor(i))));
+  let offset = res.results.length;
+  if (offset >= res.total) return;
+  const sentinel = el("div", "list-sentinel");
+  list.append(sentinel);
+  const more = new IntersectionObserver(async (entries) => {
+    if (!entries.some((e) => e.isIntersecting)) return;
+    more.disconnect();
     if (gen !== renderGeneration) return; // a newer search replaced this list
-    list.append(...res.results.slice(start, start + 250).map((i) => renderItemCard(i, fillModeFor(i))));
-  }
+    const next = await queryItems(offset, NEXT_PAGE, res.version);
+    if (next.stale && gen === renderGeneration) return void refreshItems();
+    if (!next.ok || gen !== renderGeneration) return;
+    sentinel.before(...next.results.map((i) => renderItemCard(i, fillModeFor(i))));
+    offset += next.results.length;
+    if (offset < res.total && next.results.length) more.observe(sentinel);
+    else sentinel.remove();
+  }, { rootMargin: "300px" });
+  more.observe(sentinel);
 }
 
 function renderGenHistory(history: GeneratorHistoryEntry[]) {
@@ -283,8 +322,14 @@ async function runGenerate() {
         wordCount: Number($<HTMLInputElement>("gen-words").value), separator: $<HTMLInputElement>("gen-sep").value,
         capitalize: $<HTMLInputElement>("gen-cap").checked, includeNumber: $<HTMLInputElement>("gen-num").checked,
       };
-  const res = await sendBg<{ ok: boolean; value: string; entropyBits: number; history: GeneratorHistoryEntry[] }>({ type: "GENERATE_SECRET", mode: genMode, options });
-  if (!res.ok) return;
+  const res = await sendBg<{ ok: boolean; value: string; entropyBits: number; history: GeneratorHistoryEntry[]; error?: string }>({ type: "GENERATE_SECRET", mode: genMode, options });
+  if (!res.ok) {
+    // Don't leave a password on screen that the current settings didn't make.
+    lastGenerated = "";
+    $("gen-output").textContent = "";
+    $("gen-entropy").textContent = res.error || "Couldn't generate";
+    return;
+  }
   lastGenerated = res.value;
   $("gen-output").textContent = res.value;
   $("gen-entropy").textContent = `${res.entropyBits} bits`;
@@ -369,6 +414,8 @@ async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   currentTabUrl = tab?.url ?? "";
   currentTabId = tab?.id ?? null;
+  // Ask for the list together with STATUS: when the vault is unlocked the rows are already on their way.
+  const firstPage = queryItems(0, FIRST_PAGE);
   const status = await sendBg<{ ok: boolean; unlocked: boolean; serverUrl: string; hasPin: boolean; pendingCount?: number; settings: ExtensionSettings }>({ type: "STATUS" });
   if (status.serverUrl) {
     $<HTMLInputElement>("input-server").value = status.serverUrl;
@@ -378,7 +425,7 @@ async function init() {
   }
   if (status.settings) hydrateSettingsForm(status.settings);
   $("btn-sync").dataset.count = status.pendingCount ? String(status.pendingCount) : "";
-  if (status.unlocked) { showTab("vault"); await refreshItems(); $<HTMLInputElement>("input-search").focus(); }
+  if (status.unlocked) { showTab("vault"); await refreshItems(firstPage); $<HTMLInputElement>("input-search").focus(); }
   else {
     showTab("unlock");
     const bio = Boolean(status.settings?.biometric_unlock_enabled), pin = Boolean(status.hasPin);
@@ -520,19 +567,11 @@ $("btn-scan-qr").onclick = async () => {
   try {
     const cap = await sendBg<{ ok: boolean; dataUrl?: string; error?: string }>({ type: "CAPTURE_TAB_QR" });
     if (!cap.ok || !cap.dataUrl) throw new Error(cap.error || "Tab capture failed");
-    const { decodeOtpauthQrFromDataUrl } = await import("../lib/qr.js");
-    const totpCfg = await decodeOtpauthQrFromDataUrl(cap.dataUrl);
-    const now = new Date().toISOString();
-    const host = currentTabUrl ? new URL(currentTabUrl).hostname.replace(/^www\./, "") : "";
-    await sendBg({
-      type: "SAVE_ITEM",
-      item: {
-        id: crypto.randomUUID(), type: "login", title: totpCfg.issuer || host || "Scanned 2FA",
-        domains: host ? [host] : [], username: totpCfg.account, totp: totpCfg,
-        favorite: false, preferred_for_domain: false, agent_policy: "prompt", created_at: now, updated_at: now,
-      },
-    });
-    showVaultToast(`Saved 2FA for ${totpCfg.issuer || totpCfg.account || host}`);
+    const { decodeQrTextFromDataUrl } = await import("../lib/qr.js");
+    const uri = await decodeQrTextFromDataUrl(cap.dataUrl);
+    const saved = await sendBg<{ ok: boolean; label?: string; error?: string }>({ type: "SAVE_SCANNED_TOTP", uri, url: currentTabUrl });
+    if (!saved.ok) throw new Error(saved.error || "Couldn't save the 2FA code");
+    showVaultToast(`Saved 2FA for ${saved.label}`);
     await refreshItems();
   } catch (err) { showVaultToast(err instanceof Error ? err.message : String(err)); }
 };
@@ -609,9 +648,11 @@ function bindImport(id: string, type: string, field: string, label: string, fmt:
     setStatus(r.ok ? fmt(r) : String(r.error || "Failed"));
   };
 }
-bindImport("file-bitwarden", "IMPORT_BITWARDEN", "json", "Bitwarden", (r) => `Imported ${r.imported} items.`);
-bindImport("file-1pux", "IMPORT_ONEPASSWORD", "json", "1Password", (r) => `Imported ${r.imported} items.`);
-bindImport("file-csv", "IMPORT_CSV", "text", "CSV", (r) => `Imported ${r.imported} items.`);
+const importedText = (r: Record<string, unknown>) =>
+  Number(r.skipped) > 0 ? `Imported ${r.imported} items; ${r.skipped} were already in the vault.` : `Imported ${r.imported} items.`;
+bindImport("file-bitwarden", "IMPORT_BITWARDEN", "json", "Bitwarden", importedText);
+bindImport("file-1pux", "IMPORT_ONEPASSWORD", "json", "1Password", importedText);
+bindImport("file-csv", "IMPORT_CSV", "text", "CSV", importedText);
 bindImport("file-ente", "IMPORT_ENTE", "text", "Ente Auth", (r) => `Merged ${r.merged}, created ${r.created}.`);
 
 $("btn-refresh-sessions").onclick = () => void refreshSessions();

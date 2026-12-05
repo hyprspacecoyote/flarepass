@@ -187,9 +187,248 @@ pub enum ConflictResolution {
     },
 }
 
+/// Merges two versions of a collection whose entries have an identity (`keys` gives each entry's
+/// key, in order). Without `base`: a union, `first`'s entry winning on a shared key. With `base`:
+/// an entry either side removed stays removed, and for an entry both sides kept, the side that
+/// changed it from `base` wins (`first` when both did).
+fn merge_keyed<T: Clone + PartialEq, K: Eq + std::hash::Hash + Clone>(
+    base: Option<&[T]>,
+    first: &[T],
+    second: &[T],
+    keys: impl Fn(&[T]) -> Vec<K>,
+) -> Vec<T> {
+    let index = |list: &[T]| -> std::collections::HashMap<K, T> { keys(list).into_iter().zip(list.iter().cloned()).collect() };
+    let (f, sec) = (index(first), index(second));
+    let b = base.map(index);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for k in keys(first).into_iter().chain(keys(second)) {
+        if !seen.insert(k.clone()) {
+            continue;
+        }
+        let (in_f, in_s) = (f.get(&k), sec.get(&k));
+        let in_b = b.as_ref().and_then(|b| b.get(&k));
+        let chosen = match (in_f, in_s) {
+            (Some(x), Some(y)) if x == y => Some(x),
+            (Some(x), Some(y)) => match in_b {
+                Some(orig) if x == orig => Some(y),
+                _ => Some(x),
+            },
+            // Present on one side only: removed by the other if `base` had it.
+            (Some(x), None) | (None, Some(x)) => if in_b.is_some() { None } else { Some(x) },
+            (None, None) => None,
+        };
+        if let Some(v) = chosen {
+            out.push(v.clone());
+        }
+    }
+    out
+}
+
+/// `a <= b` for two RFC 3339 timestamps, compared as instants: clients write `...Z` and
+/// `...+00:00`, with and without fractions. Falls back to comparing the text when one does not parse.
+pub(crate) fn not_after(a: &str, b: &str) -> bool {
+    match (rfc3339_instant(a), rfc3339_instant(b)) {
+        (Some(x), Some(y)) => x <= y,
+        _ => a <= b,
+    }
+}
+
+/// Seconds since the Unix epoch and nanoseconds, for `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`.
+pub(crate) fn rfc3339_instant(s: &str) -> Option<(i64, u32)> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let t = s.get(r)?;
+        if t.bytes().all(|c| c.is_ascii_digit()) { t.parse().ok() } else { None }
+    };
+    let (y, mo, d, h, mi, sec) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let mut i = 19;
+    let mut nanos = 0u32;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let frac = &s[start..i];
+        if frac.is_empty() {
+            return None;
+        }
+        let digits: String = frac.chars().chain(std::iter::repeat('0')).take(9).collect();
+        nanos = digits.parse().ok()?;
+    }
+    let offset = match s.get(i..)? {
+        "Z" | "z" => 0,
+        tz if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' => {
+            let (oh, om) = (num(i + 1..i + 3)?, num(i + 4..i + 6)?);
+            let v = oh * 3600 + om * 60;
+            if tz.starts_with('-') { -v } else { v }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let (y2, m2) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * m2 + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + h * 3600 + mi * 60 + sec - offset, nanos))
+}
+
+/// `secs`/`nanos` since the Unix epoch as `YYYY-MM-DDTHH:MM:SS.mmmZ` (the extension's `toISOString`).
+pub(crate) fn format_instant_millis(secs: i64, nanos: u32) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        nanos / 1_000_000
+    )
+}
+
+/// Keys for entries identified by `id`, made unique by occurrence (two custom fields may share
+/// a label; both are kept).
+fn occurrence_keys<T, K: Eq + std::hash::Hash + Clone>(list: &[T], id: impl Fn(&T) -> K) -> Vec<(K, usize)> {
+    let mut count: std::collections::HashMap<K, usize> = std::collections::HashMap::new();
+    list.iter()
+        .map(|x| {
+            let k = id(x);
+            let n = count.entry(k.clone()).or_default();
+            *n += 1;
+            (k, *n)
+        })
+        .collect()
+}
+
+/// A write that flushing a queued edit requires (see `SyncEngine::plan_flush`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Push {
+    /// Save this item (the edit itself, a merge, or a conflict copy under a new id).
+    Upsert { item: VaultItem },
+    /// Delete this id.
+    Delete { item_id: String, deleted_at: String },
+}
+
+/// What reached the server for an item while a newer edit of the same item stayed queued.
+/// Clients may store it sealed (see the landing records in the extension and desktop queues).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Landed {
+    /// The earlier edit went out exactly as queued (the server had not moved), at `revision`.
+    AsQueued { revision: u64, item: Option<VaultItem> },
+    /// The earlier edit went through the conflict policy (merged, copied or dropped).
+    /// `predecessor` is the item it carried (`None` for a delete); `copies` are the conflict
+    /// copies it was saved as, at the revision each landed.
+    Resolved {
+        predecessor: Option<VaultItem>,
+        #[serde(default)]
+        copies: Vec<LandedCopy>,
+    },
+}
+
+/// A conflict copy that landed for a queued edit (see `Landed::Resolved`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedCopy {
+    pub id: String,
+    pub revision: u64,
+}
+
 pub struct SyncEngine;
 
 impl SyncEngine {
+    /// Whether `plan_flush` pushes an edit queued at `base_revision` as it is: the server has not
+    /// moved since.
+    pub fn unchanged_since(state: &LocalVaultState, item_id: &str, base_revision: Option<u64>) -> bool {
+        base_revision == Some(state.revisions.get(item_id).copied().unwrap_or(0)) && !state.tombstoned.contains(item_id)
+    }
+
+    /// The base (`base_revision`, `base`) a queued edit continues from once the edit queued before
+    /// it for the same item has landed. The newer edit was made on top of the earlier one.
+    ///
+    /// - The earlier edit landed as queued: the server holds this device's own write, so the newer
+    ///   edit continues from it and can go out directly.
+    /// - Otherwise the server holds something the newer edit never saw (another device's change,
+    ///   merged in). The newer edit keeps its old `base_revision`, so the server still counts as
+    ///   moved, and takes the earlier edit as its merge base: the next flush merges only this
+    ///   device's newer changes into what is there.
+    pub fn rebase_queued(landed: Landed, base_revision: Option<u64>, base: Option<VaultItem>) -> (Option<u64>, Option<VaultItem>) {
+        match landed {
+            Landed::AsQueued { revision, item } => (Some(revision), item),
+            Landed::Resolved { predecessor: Some(item), .. } => (base_revision, Some(item)),
+            Landed::Resolved { predecessor: None, .. } => (base_revision, base),
+        }
+    }
+
+    /// The conflict copies to delete along with the item. When an edit was saved as a conflict
+    /// copy (another device had deleted the item) and the edit queued after it deletes the item,
+    /// the user deleted what they saw, which is now the copy: the delete applies to it too, at
+    /// the revision the copy landed at (an edit of the copy elsewhere meanwhile goes through the
+    /// conflict policy as usual).
+    pub fn copies_to_delete(landed: &Landed, queued_is_delete: bool) -> &[LandedCopy] {
+        match landed {
+            Landed::Resolved { predecessor: Some(_), copies } if queued_is_delete => copies,
+            _ => &[],
+        }
+    }
+
+    /// What to push for a queued edit made when the server was at `base_revision` (None for an
+    /// edit queued without one: always treated as a conflict). If the server has not moved, the
+    /// edit itself; otherwise `resolve_conflict` against the current server state.
+    pub fn plan_flush(state: &LocalVaultState, item_id: &str, pending: PendingOp, base_revision: Option<u64>, now_iso: &str) -> Vec<Push> {
+        let server_rev = state.revisions.get(item_id).copied().unwrap_or(0);
+        let server_tomb = state.tombstoned.contains(item_id);
+        if Self::unchanged_since(state, item_id, base_revision) {
+            return match pending {
+                PendingOp::Upsert { local, .. } => vec![Push::Upsert { item: *local }],
+                PendingOp::Delete { item_id, deleted_at } => vec![Push::Delete { item_id, deleted_at }],
+            };
+        }
+        if let (None, PendingOp::Delete { item_id, deleted_at }) = (base_revision, &pending) {
+            // Queued before revisions were recorded: delete as-is unless the item changed after the delete.
+            if state.items.get(item_id.as_str()).is_some_and(|it| not_after(&it.updated_at, deleted_at)) && !server_tomb {
+                return vec![Push::Delete { item_id: item_id.clone(), deleted_at: deleted_at.clone() }];
+            }
+        }
+        let server_entry = match state.items.get(item_id).filter(|_| !server_tomb) {
+            Some(item) => DecryptedEntry::Item(Box::new(item.clone())),
+            None if server_rev == 0 && !server_tomb => {
+                // Never on the server (a new item queued offline): nothing to conflict with.
+                return match pending {
+                    PendingOp::Upsert { local, .. } => vec![Push::Upsert { item: *local }],
+                    PendingOp::Delete { .. } => Vec::new(),
+                };
+            }
+            None => DecryptedEntry::Tombstone(crate::crypto::Tombstone { id: item_id.to_string(), deleted_at: now_iso.to_string() }),
+        };
+        match Self::resolve_conflict(pending, server_rev, &server_entry) {
+            ConflictResolution::AcceptTombstone { .. } => Vec::new(),
+            ConflictResolution::AcceptTombstoneAndFork { conflict_copy, .. } => vec![Push::Upsert { item: *conflict_copy }],
+            ConflictResolution::MergeAndRetry { merged_item, .. } => vec![Push::Upsert { item: *merged_item }],
+            ConflictResolution::RebaseDeleteWithConflictCopy { tombstone_id, deleted_at, conflict_copy, .. } => {
+                vec![Push::Upsert { item: *conflict_copy }, Push::Delete { item_id: tombstone_id, deleted_at }]
+            }
+        }
+    }
+
     /// Builds an encrypted `PutItemRequest` for creating or updating `item` at `expected_revision + 1`.
     pub fn prepare_put(
         keys: &UnlockedKeys,
@@ -474,7 +713,7 @@ impl SyncEngine {
             local_wins_lww,
         );
         merged.last_used_at = match (&local.last_used_at, &server.last_used_at) {
-            (Some(a), Some(b)) => Some(a.max(b).clone()),
+            (Some(a), Some(b)) => Some(if not_after(a, b) { b.clone() } else { a.clone() }),
             (Some(a), None) => Some(a.clone()),
             (None, Some(b)) => Some(b.clone()),
             (None, None) => None,
@@ -512,8 +751,8 @@ impl SyncEngine {
             out
         };
         merged.domains = merge_str_3way(base.map(|b| b.domains.as_slice()), &first.domains, &second.domains);
-        merged.tags = merge_string_set(&first.tags, &second.tags);
         merged.app_ids = merge_str_3way(base.map(|b| b.app_ids.as_slice()), &first.app_ids, &second.app_ids);
+        merged.tags = merge_str_3way(base.map(|b| b.tags.as_slice()), &first.tags, &second.tags);
 
         // Merge password history AND preserve any losing concurrent password so no secret is ever lost.
         let mut hist: Vec<PasswordHistoryEntry> = Vec::new();
@@ -549,46 +788,13 @@ impl SyncEngine {
         hist.truncate(20);
         merged.password_history = hist;
 
-        // Union-merge attachments by attachment ID.
-        let mut att_seen = HashSet::new();
-        let mut merged_att = Vec::new();
-        for att in first.attachments.iter().chain(second.attachments.iter()) {
-            if att_seen.insert(att.id.as_str()) {
-                merged_att.push(att.clone());
-            }
-        }
-        merged.attachments = merged_att;
-
-        // Union-merge passkeys by credential_id.
-        let mut pk_seen = HashSet::new();
-        let mut merged_pk = Vec::new();
-        for pk in first.passkeys.iter().chain(second.passkeys.iter()) {
-            if pk_seen.insert(pk.credential_id.as_str()) {
-                merged_pk.push(pk.clone());
-            }
-        }
-        merged.passkeys = merged_pk;
-
-        // Union-merge URI match rules (deduplicated by uri + match_mode).
-        let mut uri_seen = HashSet::new();
-        let mut merged_uris = Vec::new();
-        for rule in first.uris.iter().chain(second.uris.iter()) {
-            let key = (rule.uri.as_str(), rule.match_mode as u8);
-            if uri_seen.insert(key) {
-                merged_uris.push(rule.clone());
-            }
-        }
-        merged.uris = merged_uris;
-
-        // Union-merge custom fields by label (LWW winner takes precedence on same label).
-        let mut cf_seen = HashSet::new();
-        let mut merged_cf = Vec::new();
-        for field in first.custom_fields.iter().chain(second.custom_fields.iter()) {
-            if cf_seen.insert(field.label.as_str()) {
-                merged_cf.push(field.clone());
-            }
-        }
-        merged.custom_fields = merged_cf;
+        // Collections keyed by identity: union of both sides, minus whatever either side removed
+        // from `base` (so a URI rule, passkey, attachment or custom field deleted on one device
+        // stays deleted). Without `base`, a plain union.
+        merged.attachments = merge_keyed(base.map(|b| b.attachments.as_slice()), &first.attachments, &second.attachments, |l| occurrence_keys(l, |a| a.id.clone()));
+        merged.passkeys = merge_keyed(base.map(|b| b.passkeys.as_slice()), &first.passkeys, &second.passkeys, |l| occurrence_keys(l, |p| p.credential_id.clone()));
+        merged.uris = merge_keyed(base.map(|b| b.uris.as_slice()), &first.uris, &second.uris, |l| occurrence_keys(l, |r| (r.uri.clone(), r.match_mode as u8)));
+        merged.custom_fields = merge_keyed(base.map(|b| b.custom_fields.as_slice()), &first.custom_fields, &second.custom_fields, |l| occurrence_keys(l, |f| f.label.clone()));
 
         merged
     }

@@ -11,6 +11,7 @@ pub struct PasswordStrength {
 }
 
 /// Evaluates password strength locally using `zxcvbn` (zero network).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn evaluate_password_strength(password: &str, user_inputs: &[&str]) -> PasswordStrength {
     let est = zxcvbn::zxcvbn(password, user_inputs);
     let warning = est
@@ -25,6 +26,14 @@ pub fn evaluate_password_strength(password: &str, user_inputs: &[&str]) -> Passw
             .to_string(),
         warning,
     }
+}
+
+/// The browser build leaves zxcvbn out (its dictionaries are ~1 MB of WebAssembly), so it rates
+/// every password 4 and vault health there flags weak passwords by length (< 12) alone, as the
+/// extension always has.
+#[cfg(target_arch = "wasm32")]
+pub fn evaluate_password_strength(_password: &str, _user_inputs: &[&str]) -> PasswordStrength {
+    PasswordStrength { score: 4, crack_time_display: String::new(), warning: None }
 }
 
 /// Computes the uppercase hex SHA-1 `(5-char prefix, 35-char suffix)` for HIBP k-anonymity.

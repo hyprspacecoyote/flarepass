@@ -1,36 +1,32 @@
 import {
-  isNeverFillUrl,
-  matchItemsForUrl,
-  normalizeHost,
-  normalizeHostWithPort,
-  searchItems,
-} from "../lib/domain.js";
-import {
-  clearGeneratorHistory,
   generatePassphrase,
   generatePassword,
-  loadGeneratorHistory,
-  recordGeneratorHistory,
-} from "../lib/generator.js";
-import { checkPasswordsBreachedHibp } from "../lib/hibp.js";
-import {
   importBitwardenJson,
   importGenericCsv,
   importOnePasswordJson,
-  mergeEnteExport,
-} from "../lib/importers.js";
-import { loadSettings, saveSettings } from "../lib/settings.js";
-import { effectiveTotpCode, generateTotpAt } from "../lib/totp.js";
+  initCore,
+  isNeverFillUrl,
+  isValidRpIdForOrigin,
+  normalizeHost,
+  normalizeHostWithPort,
+  normalizeServerOrigin,
+  parseOtpauthUri,
+  totpNow,
+} from "../lib/core.js";
+import { checkPasswordsBreachedHibp } from "../lib/hibp.js";
+import {
+  clearGeneratorHistory,
+  loadGeneratorHistory,
+  loadSettings,
+  recordGeneratorHistory,
+  saveSettings,
+} from "../lib/settings.js";
 import type { ExtensionSettings, VaultItem } from "../lib/types.js";
 import { WorkerApiClient } from "../lib/api.js";
 import { detectCategory } from "../../../ui/categories.js";
 import { folderOf, groupOf, isPortScoped, portsOf, withFolder, withPortScope } from "../lib/item-meta.js";
-import { ExtensionVaultStore, normalizeServerOrigin } from "../lib/vault.js";
-import {
-  createPasskey,
-  isValidRpIdForOrigin,
-  signPasskeyAssertion,
-} from "../lib/webauthn.js";
+import { ExtensionVaultStore } from "../lib/vault.js";
+import { createPasskey, signPasskeyAssertion } from "../lib/webauthn.js";
 
 const NATIVE_HOST_NAME = "com.flarepass.host";
 const CLIPBOARD_CLEAR_ALARM = "vw-clipboard-clear";
@@ -38,11 +34,11 @@ const LAST_CLIPBOARD_KEY = "vw_last_clipboard_secret";
 
 const store = new ExtensionVaultStore();
 let readyPromise: Promise<void> | null = null;
-const tabCycleIndex = new Map<number, { url: string; index: number }>();
+const tabCycleIndex = new Map<number, { url: string; index: number; order: string[] }>();
 
 function ensureReady(): Promise<void> {
   if (!readyPromise) {
-    readyPromise = store.hydrate();
+    readyPromise = initCore().then(() => store.hydrate());
   }
   return readyPromise;
 }
@@ -159,6 +155,34 @@ async function clearClipboardIfUnchanged(): Promise<void> {
   }
 }
 
+/** The ranked list for one query, kept until the vault changes (pages of one list share it). */
+let lastList: { query: string; version: number; all: ReturnType<typeof summaryOf>[]; groups: Record<string, number>; favorites: ReturnType<typeof summaryOf>[] } | null = null;
+function rankedList(query: string) {
+  if (lastList?.query === query && lastList.version === store.version) return lastList;
+  const all = store.search(query).map(summaryOf);
+  const groups: Record<string, number> = {};
+  const favorites: ReturnType<typeof summaryOf>[] = [];
+  for (const i of all) {
+    groups[i.group] = (groups[i.group] ?? 0) + 1;
+    if (i.favorite) favorites.push(i);
+  }
+  lastList = { query, version: store.version, all, groups, favorites };
+  return lastList;
+}
+
+// Decrypted summaries must not outlive the unlocked vault.
+store.onReset = () => {
+  lastList = null;
+};
+
+/** Summaries are cached per item object: the store replaces an item's object whenever it changes. */
+const summaryCache = new WeakMap<VaultItem, ReturnType<typeof summarize>>();
+function summaryOf(item: VaultItem) {
+  let s = summaryCache.get(item);
+  if (!s) summaryCache.set(item, (s = summarize(item)));
+  return s;
+}
+
 function summarize(item: VaultItem) {
   return {
     id: item.id,
@@ -243,32 +267,46 @@ function extractTrustedWebSender(
   return { originUrl, crossOrigin };
 }
 
+/** Set only by the toolbar popup's "Fill anyway (this site doesn't match)" button. */
+const USER_FORCED_FILL = Symbol("user pressed Fill anyway in the toolbar popup");
+
+/**
+ * The only place a page receives a saved item (the only sender of FILL_CREDENTIALS).
+ * A login goes only where flarepass-core's matcher offers it (`store.offers`); cards and
+ * identities are not tied to a site and always need a click in extension UI. The single
+ * exception is a login the user explicitly forced from the toolbar popup.
+ */
 async function fillItemIntoTab(
   tabId: number,
   tabUrl: string,
   item: VaultItem,
   frameId = 0,
   confirmedFullForm = false,
+  override?: typeof USER_FORCED_FILL,
 ): Promise<{ filled: boolean; totpCopied: boolean; totpRolledOver: boolean }> {
+  const refused = { filled: false, totpCopied: false, totpRolledOver: false };
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(tabUrl);
   } catch {
-    return { filled: false, totpCopied: false, totpRolledOver: false };
+    return refused;
   }
   if (!isAllowedWebProtocol(parsedUrl)) {
-    return { filled: false, totpCopied: false, totpRolledOver: false };
+    return refused;
   }
   const settings = await loadSettings();
+  const isLogin = item.type !== "card" && item.type !== "identity";
+  if (isLogin && override !== USER_FORCED_FILL && !store.offers(item.id, tabUrl, settings.never_fill_domains)) {
+    return refused;
+  }
   const expectedOrigin = parsedUrl.origin;
 
   let totpCodeToUse: string | undefined;
   let totpRolledOver = false;
   if (item.totp) {
-    const t = await generateTotpAt(item.totp);
-    const eff = effectiveTotpCode(t, settings.totp_rollover_seconds);
-    totpCodeToUse = eff.code;
-    totpRolledOver = eff.rolledOver;
+    const t = totpNow(item.totp, settings.totp_rollover_seconds);
+    totpCodeToUse = t.effective_code;
+    totpRolledOver = t.rolled_over;
   }
 
   const isCard = item.type === "card";
@@ -363,10 +401,17 @@ chrome.commands?.onCommand.addListener(async (command) => {
   const matches = store.matchForUrl(tab.url, settings.never_fill_domains);
   if (matches.length === 0) return;
 
+  // Pressing again cycles in the order the first press saw: each fill records a use, which
+  // reorders the matches.
   const prev = tabCycleIndex.get(tab.id);
-  const idx = prev && prev.url === tab.url ? (prev.index + 1) % matches.length : 0;
-  tabCycleIndex.set(tab.id, { url: tab.url, index: idx });
-  await fillItemIntoTab(tab.id, tab.url, matches[idx]!).catch(() => {});
+  const ids = matches.map((m) => m.id);
+  const same = prev && prev.url === tab.url && prev.order.length === ids.length && prev.order.every((id) => ids.includes(id));
+  const order = same ? prev.order : ids;
+  const idx = same ? (prev.index + 1) % order.length : 0;
+  tabCycleIndex.set(tab.id, { url: tab.url, index: idx, order });
+  const item = matches.find((m) => m.id === order[idx])!;
+  const res = await fillItemIntoTab(tab.id, tab.url, item).catch(() => null);
+  if (res?.filled) void store.markUsed(item.id);
 });
 
 // Background delta sync + trash auto-purge every 5 minutes, plus clipboard clear alarm.
@@ -402,7 +447,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 function itemMatchesExactHost(item: VaultItem, pageUrl: string, neverFillDomains: string[]): boolean {
-  if (matchItemsForUrl([item], pageUrl, neverFillDomains).length === 0) return false;
+  if (!store.offers(item.id, pageUrl, neverFillDomains)) return false;
   const pageHost = normalizeHost(pageUrl);
   if (!pageHost) return false;
   return (
@@ -443,7 +488,7 @@ async function authorizeAndFillItem(
   if (
     !isStructured &&
     !(opts.fromPopup && opts.forceDomainMismatch) &&
-    matchItemsForUrl([item], tabUrl, neverFillDomains).length === 0
+    !store.offers(item.id, tabUrl, neverFillDomains)
   ) {
     return { ok: false, error: "Item does not match this site" };
   }
@@ -465,7 +510,9 @@ async function authorizeAndFillItem(
     if (!decision.approved) return { ok: false, error: "Cancelled" };
     confirmedFullForm = true;
   }
-  const res = await fillItemIntoTab(tabId, tabUrl, item, opts.frameId ?? 0, confirmedFullForm);
+  const forced = opts.fromPopup && opts.forceDomainMismatch ? USER_FORCED_FILL : undefined;
+  const res = await fillItemIntoTab(tabId, tabUrl, item, opts.frameId ?? 0, confirmedFullForm, forced);
+  if (res.filled) void store.markUsed(item.id);
   return { ok: true, ...res };
 }
 
@@ -613,7 +660,11 @@ async function handleContentAutofillMessage(
       const existing = store.getItemById(msg.existingId);
       // Require full matchItemsForUrl (scheme/never-fill/trashed) AND exact host match for updates.
       if (existing && itemMatchesExactHost(existing, pageUrl, settings.never_fill_domains)) {
-        await store.saveItem({ ...existing, username: username || existing.username, password });
+        // Checked again on the item as it is when written: its sites may have changed meanwhile.
+        await store.updateItem(existing.id, (current) => {
+          if (!itemMatchesExactHost(current, pageUrl, settings.never_fill_domains)) throw new Error("Item does not match exact host");
+          return { ...current, username: username || current.username, password };
+        });
         return { ok: true };
       }
       return { ok: false, error: "Item does not match exact host" };
@@ -682,7 +733,7 @@ async function handleMessage(
 
   switch (msg.type) {
     case "STATUS": {
-      const settings = await loadSettings();
+      const [settings, pendingCount, hasPin] = await Promise.all([loadSettings(), store.getPendingCount(), store.hasPin()]);
       const all = store.getItems();
       const activeCount = all.filter((i) => !i.trashed_at).length;
       const trashCount = all.length - activeCount;
@@ -692,9 +743,9 @@ async function handleMessage(
         serverUrl: store.getServerUrl(),
         itemCount: activeCount,
         trashCount,
-        pendingCount: await store.getPendingCount(),
+        pendingCount,
         lockTimeoutMinutes: store.getLockTimeoutMinutes(),
-        hasPin: await store.hasPin(),
+        hasPin,
         settings,
       };
     }
@@ -839,7 +890,8 @@ async function handleMessage(
 
     case "FILL_ITEM": {
       const tabId = Number(msg.tabId);
-      const tabUrl = String(msg.tabUrl ?? "");
+      // Match against what the tab shows now, not the URL the popup saw when it opened.
+      const tabUrl = tabId ? ((await chrome.tabs.get(tabId).catch(() => null))?.url ?? "") : "";
       if (!tabId || !tabUrl) return { ok: false, error: "Missing active tab" };
       const settings = await loadSettings();
       return authorizeAndFillItem(tabId, tabUrl, String(msg.id ?? ""), settings.never_fill_domains, {
@@ -849,39 +901,36 @@ async function handleMessage(
     }
 
     case "QUERY_ITEMS": {
+      // One page of the list (offset/limit) with the counts the filter row needs, so opening
+      // the popup or typing never ships the whole vault to the popup.
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const settings = await loadSettings();
-      const all = store.getItems();
-      const trashed = Boolean(msg.trashed);
-      if (trashed) {
-        return {
-          ok: true,
-          matched: [],
-          results: all.filter((i) => Boolean(i.trashed_at)).map(summarize),
-        };
+      const page = <T>(list: T[]) => {
+        const offset = Math.max(0, Number(msg.offset) || 0);
+        return msg.limit === undefined ? list.slice(offset) : list.slice(offset, offset + Math.max(0, Number(msg.limit) || 0));
+      };
+      if (msg.trashed) {
+        const trashed = store.getItems().filter((i) => Boolean(i.trashed_at)).map(summaryOf);
+        return { ok: true, matched: [], results: page(trashed), total: trashed.length };
       }
+      // A later page of a list that has since changed would skip or repeat rows: tell the popup to start over.
+      if (msg.offset && msg.version !== store.version) return { ok: false, stale: true };
       const url = typeof msg.url === "string" ? msg.url : "";
       const query = typeof msg.query === "string" ? msg.query : "";
-      const matched =
-        url && !query ? store.matchForUrl(url, settings.never_fill_domains).map(summarize) : [];
-      const results = searchItems(all, query).map(summarize);
-      return { ok: true, matched, results };
-    }
-
-    case "GET_ITEM_FULL": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const item = store.getItemById(String(msg.id ?? ""));
-      if (!item) return { ok: false, error: "Item not found" };
-      const settings = await loadSettings();
-      let totp:
-        | { code: string; next_code: string; remaining_seconds: number; period: number; rolledOver: boolean; effectiveCode: string }
-        | undefined;
-      if (item.totp) {
-        const t = await generateTotpAt(item.totp);
-        const eff = effectiveTotpCode(t, settings.totp_rollover_seconds);
-        totp = { ...t, rolledOver: eff.rolledOver, effectiveCode: eff.code };
-      }
-      return { ok: true, item, totp };
+      const filter = typeof msg.filter === "string" ? msg.filter : "all";
+      const matched = url && !query && !msg.offset ? store.matchForUrl(url, settings.never_fill_domains).map(summaryOf) : [];
+      const { all, groups, favorites } = rankedList(query);
+      const shown = filter === "all" ? all : filter === "fav" ? favorites : all.filter((i) => i.group === filter);
+      return {
+        ok: true,
+        matched: msg.offset ? [] : matched,
+        favorites: msg.offset || filter !== "all" || query ? [] : favorites,
+        results: page(shown),
+        total: shown.length,
+        groups,
+        favCount: favorites.length,
+        version: store.version,
+      };
     }
 
     case "GET_ITEM_SECRET": {
@@ -891,16 +940,17 @@ async function handleMessage(
       const settings = await loadSettings();
       let totp: { code: string; next_code: string; effective_code: string; rolled_over: boolean; remaining_seconds: number } | undefined;
       if (item.totp) {
-        const t = await generateTotpAt(item.totp);
-        const eff = effectiveTotpCode(t, settings.totp_rollover_seconds);
+        const t = totpNow(item.totp, settings.totp_rollover_seconds);
         totp = {
           code: t.code,
           next_code: t.next_code,
-          effective_code: eff.code,
-          rolled_over: eff.rolledOver,
+          effective_code: t.effective_code,
+          rolled_over: t.rolled_over,
           remaining_seconds: t.remaining_seconds,
         };
       }
+      // The popup asks for the secret only to copy the password.
+      void store.markUsed(item.id);
       return {
         ok: true,
         username: item.username,
@@ -909,30 +959,56 @@ async function handleMessage(
       };
     }
 
+    case "SAVE_SCANNED_TOTP": {
+      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
+      const totp = parseOtpauthUri(String(msg.uri ?? ""));
+      const host = typeof msg.url === "string" && msg.url ? normalizeHost(msg.url) ?? "" : "";
+      const now = new Date().toISOString();
+      await store.saveItem({
+        id: crypto.randomUUID(),
+        type: "login",
+        title: totp.issuer || host || "Scanned 2FA",
+        domains: host ? [host] : [],
+        username: totp.account,
+        totp,
+        favorite: false,
+        preferred_for_domain: false,
+        agent_policy: "prompt",
+        created_at: now,
+        updated_at: now,
+      });
+      return { ok: true, label: totp.issuer || totp.account || host };
+    }
+
     case "GET_TOTP": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
       const item = store.getItemById(String(msg.id ?? ""));
       if (!item?.totp) return { ok: false, error: "No TOTP configured" };
       const settings = await loadSettings();
-      const totp = await generateTotpAt(item.totp);
-      const eff = effectiveTotpCode(totp, settings.totp_rollover_seconds);
-      return { ok: true, totp, effective_code: eff.code, rolled_over: eff.rolledOver };
+      const t = totpNow(item.totp, settings.totp_rollover_seconds);
+      const totp = { code: t.code, next_code: t.next_code, remaining_seconds: t.remaining_seconds, period: t.period };
+      void store.markUsed(item.id); // asked for only to copy the code
+      return { ok: true, totp, effective_code: t.effective_code, rolled_over: t.rolled_over };
     }
 
     case "UPDATE_ITEM_META": {
       // Changes only organization fields, so the popup never handles secrets to edit them.
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const existing = store.getItemById(String(msg.id ?? ""));
-      if (!existing) return { ok: false, error: "Item not found" };
-      let next: VaultItem = { ...existing };
-      if (typeof msg.favorite === "boolean") next.favorite = msg.favorite;
-      if (msg.folder === null || typeof msg.folder === "string") next = withFolder(next, msg.folder || null);
-      if (typeof msg.portOnly === "boolean") next = withPortScope(next, msg.portOnly);
-      if (msg.icon === null || (typeof msg.icon === "string" && /^[a-z]{2,12}$/.test(msg.icon))) {
-        if (msg.icon) next.icon = msg.icon; else delete next.icon;
-      }
-      await store.saveItem(next);
-      return { ok: true, item: summarize(store.getItemById(next.id) ?? next) };
+      const id = String(msg.id ?? "");
+      if (!store.getItemById(id)) return { ok: false, error: "Item not found" };
+      let saved: VaultItem | null = null;
+      await store.updateItem(id, (existing) => {
+        let next: VaultItem = { ...existing };
+        if (typeof msg.favorite === "boolean") next.favorite = msg.favorite;
+        if (msg.folder === null || typeof msg.folder === "string") next = withFolder(next, msg.folder || null);
+        if (typeof msg.portOnly === "boolean") next = withPortScope(next, msg.portOnly);
+        if (msg.icon === null || (typeof msg.icon === "string" && /^[a-z]{2,12}$/.test(msg.icon))) {
+          if (msg.icon) next.icon = msg.icon; else delete next.icon;
+        }
+        saved = next;
+        return next;
+      });
+      return { ok: true, item: summaryOf(store.getItemById(id) ?? saved!) };
     }
 
     case "LIST_FOLDERS": {
@@ -943,12 +1019,6 @@ async function handleMessage(
         if (f && !i.trashed_at) folders.add(f);
       }
       return { ok: true, folders: [...folders].sort((a, b) => a.localeCompare(b)) };
-    }
-
-    case "SAVE_ITEM": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      await store.saveItem(msg.item as VaultItem);
-      return { ok: true };
     }
 
     case "TRASH_ITEM": {
@@ -995,29 +1065,8 @@ async function handleMessage(
 
     case "GET_HEALTH": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const active = store.getItems().filter((i) => !i.trashed_at && i.type === "login");
-      const weakIds: string[] = [];
-      const no2faIds: string[] = [];
-      const byPw = new Map<string, string[]>();
-      for (const item of active) {
-        if (item.password) {
-          if (item.password.length < 12) weakIds.push(item.id);
-          const arr = byPw.get(item.password) ?? [];
-          arr.push(item.id);
-          byPw.set(item.password, arr);
-          if (!item.totp && !(item.passkeys && item.passkeys.length > 0)) {
-            no2faIds.push(item.id);
-          }
-        }
-      }
-      const reusedGroups = Array.from(byPw.values()).filter((g) => g.length > 1);
-      return {
-        ok: true,
-        totalLogins: active.length,
-        weakIds,
-        reusedGroups,
-        no2faIds,
-      };
+      const h = store.health();
+      return { ok: true, totalLogins: h.total_logins, weakIds: h.weak_ids, reusedGroups: h.reused_groups, no2faIds: h.no_2fa_ids };
     }
 
     case "RUN_HIBP_CHECK": {
@@ -1036,51 +1085,20 @@ async function handleMessage(
       return { ok: true, dataUrl };
     }
 
-    case "UPLOAD_ATTACHMENT": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const bytes = Uint8Array.from(atob(String(msg.dataB64 ?? "")), (c) => c.charCodeAt(0));
-      const meta = await store.uploadAttachment(
-        String(msg.itemId ?? ""),
-        String(msg.filename ?? "file.bin"),
-        String(msg.mimeType ?? "application/octet-stream"),
-        bytes,
-      );
-      return { ok: true, meta };
-    }
-
-    case "DOWNLOAD_ATTACHMENT": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const bytes = await store.downloadAttachment(String(msg.itemId ?? ""), String(msg.attId ?? ""));
-      let bin = "";
-      for (const b of bytes) bin += String.fromCharCode(b);
-      return { ok: true, dataB64: btoa(bin) };
-    }
-
-    case "DELETE_ATTACHMENT": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      await store.removeAttachment(String(msg.itemId ?? ""), String(msg.attId ?? ""));
-      return { ok: true };
-    }
-
-    case "IMPORT_BITWARDEN": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const report = importBitwardenJson(String(msg.json ?? ""));
-      await store.saveItems(report.items);
-      return { ok: true, imported: report.items.length, warnings: report.warnings };
-    }
-
-    case "IMPORT_CSV": {
-      if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const report = importGenericCsv(String(msg.text ?? ""));
-      await store.saveItems(report.items);
-      return { ok: true, imported: report.items.length, warnings: report.warnings };
-    }
-
+    case "IMPORT_BITWARDEN":
+    case "IMPORT_CSV":
     case "IMPORT_ONEPASSWORD": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const report = importOnePasswordJson(String(msg.json ?? ""));
-      await store.saveItems(report.items);
-      return { ok: true, imported: report.items.length, warnings: report.warnings };
+      const report =
+        msg.type === "IMPORT_CSV"
+          ? importGenericCsv(String(msg.text ?? ""))
+          : msg.type === "IMPORT_ONEPASSWORD"
+            ? importOnePasswordJson(String(msg.json ?? ""))
+            : importBitwardenJson(String(msg.json ?? ""));
+      // Importing a file again adds only what is not in the vault already.
+      const { items, skipped } = store.newItemsOnly(report.items);
+      await store.saveItems(items);
+      return { ok: true, imported: items.length, skipped, warnings: report.warnings };
     }
 
     case "EXPORT_BACKUP": {
@@ -1130,12 +1148,8 @@ async function handleMessage(
 
     case "IMPORT_ENTE": {
       if (!store.isUnlocked()) return { ok: false, error: "Locked" };
-      const items = store.getItems().map((i) => ({ ...i }));
-      const beforeIds = new Set(items.map((i) => i.id));
-      const beforeTotp = new Map(items.map((i) => [i.id, Boolean(i.totp)]));
-      const summary = mergeEnteExport(items, String(msg.text ?? ""));
-      await store.saveItems(items.filter((item) => !beforeIds.has(item.id) || (item.totp && !beforeTotp.get(item.id))));
-      return { ok: true, ...summary };
+      // Counts only: the popup never receives item contents.
+      return { ok: true, ...(await store.importEnte(String(msg.text ?? ""))) };
     }
 
     case "PASSKEY_PROMPT_INFO": {
@@ -1267,17 +1281,17 @@ async function handlePasskeyMessage(
 
     const userNameStr = typeof msg.userName === "string" ? msg.userName.trim() : "";
     const existing = userNameStr
-      ? matchItemsForUrl(store.getItems(), `https://${rpId}`).find(
+      ? store.matchForUrl(`https://${rpId}`).find(
           (i) => i.username?.toLowerCase() === userNameStr.toLowerCase(),
         )
       : undefined;
 
     const nowIso = new Date().toISOString();
     if (existing) {
-      await store.saveItem({
-        ...existing,
-        passkeys: [...(existing.passkeys ?? []), created.record],
-        updated_at: nowIso,
+      await store.updateItem(existing.id, (current) => {
+        // Checked again on the item as it is when written: it may have been trashed meanwhile.
+        if (!store.matchForUrl(`https://${rpId}`).some((i) => i.id === current.id)) throw new Error("Login no longer matches this site");
+        return { ...current, passkeys: [...(current.passkeys ?? []), created.record], updated_at: nowIso };
       });
     } else {
       await store.saveItem({
@@ -1331,6 +1345,7 @@ async function handlePasskeyMessage(
       challengeB64Url: String(msg.challengeB64Url ?? ""),
       userVerified: false,
     });
+    void store.markUsed(picked.item.id);
     return { ok: true, fallback: false, response: assertion };
   }
 
@@ -1361,6 +1376,7 @@ async function handlePasskeyMessage(
     challengeB64Url: String(msg.challengeB64Url ?? ""),
     userVerified: false,
   });
+  void store.markUsed(chosen.item.id);
 
   return { ok: true, fallback: false, response: assertion };
 }

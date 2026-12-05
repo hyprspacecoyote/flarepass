@@ -4,19 +4,10 @@ import UIKit
 import FlarepassShared
 
 /// System-wide iOS AutoFill Credential Provider Extension.
-/// Enforces exact-host or strict registrable-domain suffix matching (never substring matching)
-/// and always completes or cancels the request so the AutoFill sheet never hangs.
+/// Fills only what flarepass-core's matcher offers (`UnlockedVault.autofillLogin`) and always
+/// completes or cancels the request so the AutoFill sheet never hangs.
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private let store = KeychainVaultStore()
-
-    private static func serviceTargetUrl(from identifier: ASCredentialServiceIdentifier) -> String? {
-        let raw = identifier.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return nil }
-        if identifier.type == .URL || raw.contains("://") {
-            return raw
-        }
-        return "https://\(raw)"
-    }
 
     override func provideCredentialWithoutUserInteraction(
         for credentialIdentity: ASPasswordCredentialIdentity
@@ -37,20 +28,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             )
             return
         }
-        let allItems = store.loadCachedItems(using: key)
-        let targetUrls = serviceIdentifiers.compactMap(Self.serviceTargetUrl)
-        var seen = Set<String>()
-        var matched: [VaultItem] = []
-        for url in targetUrls {
-            for item in DomainMatcher.matchItemsForUrl(allItems, targetUrl: url) {
-                if seen.insert(item.id).inserted {
-                    matched.append(item)
-                }
-            }
-        }
-        if let preferred = matched.first(where: { $0.preferredForDomain }) ?? matched.first,
-           let username = preferred.username,
-           let password = preferred.password {
+        // flarepass-core decides what matches (UnlockedVault.autofillLogin; the extension's matcher).
+        let chosen = store.openCachedVault(using: key)?.autofillLogin(
+            serviceIdentifiers: serviceIdentifiers.map { ($0.identifier, $0.type == .URL) }
+        )
+        if let chosen, let username = chosen.username, let password = chosen.password {
+            store.recordUse(itemId: chosen.id)
             let credential = ASPasswordCredential(user: username, password: password)
             extensionContext.completeRequest(withSelectedCredential: credential, completionHandler: nil)
             return

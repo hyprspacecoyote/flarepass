@@ -4,19 +4,20 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "build": "vite build && node scripts/build-manifests.mjs",
+    "typecheck": "npm run core && tsc --noEmit",
+    "test": "npm run core && vitest run",
+    "build": "npm run core && vite build && node scripts/build-manifests.mjs",
     "build:chrome": "npm run build",
     "build:firefox": "npm run build",
     "gauntlet": "npm run build && npm run gauntlet:run",
     "gauntlet:run": "vitest run --config gauntlet/vitest.config.ts gauntlet/gauntlet.e2e.ts",
-    "gauntlet:firefox": "npm run build && vitest run --config gauntlet/vitest.config.ts gauntlet/firefox.e2e.ts"
+    "gauntlet:firefox": "npm run build && vitest run --config gauntlet/vitest.config.ts gauntlet/firefox.e2e.ts",
+    "core": "node scripts/build-core.mjs",
+    "bench": "npm run build && npm run bench:run",
+    "bench:run": "vitest run --config bench/vitest.config.ts"
   },
   "dependencies": {
-    "hash-wasm": "^4.12.0",
-    "jsqr": "^1.4.0",
-    "tldts": "^6.1.86"
+    "jsqr": "^1.4.0"
   },
   "devDependencies": {
     "@angular/common": "^19.0.5",

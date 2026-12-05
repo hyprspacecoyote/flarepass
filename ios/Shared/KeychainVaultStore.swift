@@ -74,18 +74,49 @@ public final class KeychainVaultStore: Sendable {
             .appendingPathComponent("encrypted-cache.json")
     }
 
-    public func loadCachedItems(using key: SymmetricKey) -> [VaultItem] {
-        guard let url = cacheFileURL(),
-              let data = try? Data(contentsOf: url),
-              let encrypted = try? JSONDecoder().decode([EncryptedItem].self, from: data) else {
-            return []
+    /// Opens the unlocked vault from the App Group cache with `key` (nil when there is no cache),
+    /// with the uses recorded on this device applied.
+    public func openCachedVault(using key: SymmetricKey) -> UnlockedVault? {
+        let cached = cacheFileURL()
+            .flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? Core.decoder.decode([EncryptedItem].self, from: $0) } ?? []
+        let vault = try? UnlockedVault(vaultKey: key.withUnsafeBytes { Data($0) }, cached: cached)
+        vault?.noteUses(loadUses())
+        return vault
+    }
+
+    // MARK: Uses on this device
+
+    // Uses are kept by each device and never synced (the browser extension and desktop app do the
+    // same): item id → time of the last use here (no names, sites or secrets). They only rank
+    // recently used logins first.
+
+    private static let maxUses = 2000
+
+    public func usesFileURL() -> URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId)?
+            .appendingPathComponent("item-uses.json")
+    }
+
+    /// Item id → ISO 8601 time of its last use on this device.
+    public func loadUses() -> [String: String] {
+        usesFileURL()
+            .flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+    }
+
+    /// Records a use of `itemId` at `date` (the most recent uses are kept).
+    public func recordUse(itemId: String, at date: Date = Date()) {
+        guard let url = usesFileURL() else { return }
+        var uses = loadUses()
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        uses[itemId] = iso.string(from: date)
+        if uses.count > Self.maxUses {
+            uses = Dictionary(uniqueKeysWithValues: uses.sorted { $0.value > $1.value }.prefix(Self.maxUses).map { ($0.key, $0.value) })
         }
-        return encrypted.compactMap { enc in
-            guard let entry = try? VaultCrypto.decryptEntry(enc, vaultKey: key),
-                  case let .item(item) = entry else {
-                return nil
-            }
-            return item
-        }
+        guard let data = try? JSONEncoder().encode(uses) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }

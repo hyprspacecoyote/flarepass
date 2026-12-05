@@ -7,11 +7,12 @@ PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ ! -d "$PROJECT_DIR/Flarepass.xcodeproj" ]; then
   echo "Flarepass.xcodeproj not yet generated (v0.1 ships verified SwiftPM FlarepassShared + App/AutoFill sources)."
   echo "Running swift test on FlarepassShared instead..."
-  (cd "$PROJECT_DIR" && swift test)
+  (cd "$PROJECT_DIR" && ./build-core.sh && swift test)
   exit 0
 fi
 
 DERIVED="/tmp/flarepass-ios-release"
+"$PROJECT_DIR/build-core.sh"
 VERSION="0.1"
 STAMP="$(date +%Y%m%d-%H%M)"
 NAME="Flarepass-${VERSION}-${STAMP}.ipa"

@@ -17,8 +17,7 @@ import { build } from "esbuild";
 import { compile } from "svelte/compiler";
 import { readFileSync } from "node:fs";
 import { chromium, type BrowserContext, type CDPSession, type Frame, type Page, type Worker } from "playwright";
-import { bytesToBase64, decryptEntry, encryptItem } from "../src/lib/crypto.js";
-import { generateTotpAt } from "../src/lib/totp.js";
+import { bytesToBase64, decryptEntry, encryptItem, totpNow } from "./core-node.js";
 import type { EncryptedItem, VaultItem } from "../src/lib/types.js";
 
 const EXT_DIR = resolve(import.meta.dirname, "../dist/chrome");
@@ -128,6 +127,8 @@ export class Gauntlet {
   pages: SitePages = {};
   libs: Record<string, string> = {};
   items: VaultItem[] = [];
+  /** An extension page used to talk to the background the way the toolbar popup does. */
+  popup?: Page;
 
   async start(items: VaultItem[]): Promise<void> {
     this.items = items;
@@ -160,7 +161,7 @@ export class Gauntlet {
 
     const encrypted: EncryptedItem[] = [];
     for (const it of items) {
-      encrypted.push(await encryptItem(this.vaultKey, it, 1, it.updated_at));
+      encrypted.push(encryptItem(this.vaultKey, it, 1, it.updated_at));
     }
     await this.sw.evaluate(
       async ({ meta, encrypted, session, settings }) => {
@@ -200,7 +201,7 @@ export class Gauntlet {
   async lastPut(sinceCount: number): Promise<VaultItem | null> {
     const p = this.api.puts[this.api.puts.length - 1];
     if (!p || this.api.puts.length <= sinceCount) return null;
-    const entry = await decryptEntry(this.vaultKey, {
+    const entry = decryptEntry(this.vaultKey, {
       id: p.id,
       revision: p.body.item_revision,
       version: p.body.version,
@@ -508,6 +509,25 @@ export class T {
     }
   }
 
+  /**
+   * Sends a runtime message as the toolbar popup does (from a trusted extension page), with
+   * `tabId` filled in for the tab showing `url` (default: this fixture's page).
+   */
+  async asPopup<R = Record<string, unknown>>(msg: Record<string, unknown>, url = this.page.url()): Promise<R> {
+    if (!this.g.popup || this.g.popup.isClosed()) {
+      this.g.popup = await this.g.context.newPage();
+      await this.g.popup.goto(`chrome-extension://${new URL(this.g.sw.url()).host}/src/popup/index.html`);
+    }
+    return this.g.popup.evaluate(
+      async ({ msg, url }) => {
+        const tab = (await chrome.tabs.query({})).find((t) => t.url === url);
+        if (!tab?.id) throw new Error(`tab not found for ${url}`);
+        return chrome.runtime.sendMessage({ ...msg, tabId: tab.id, tabUrl: url });
+      },
+      { msg, url },
+    ) as Promise<R>;
+  }
+
   /** Sends FILL_CREDENTIALS straight to the tab's top frame from the service worker (popup/shortcut path). */
   async forceFill(payload: Record<string, unknown>, expectedOrigin?: string): Promise<{ ok?: boolean; filled?: boolean } | undefined> {
     const url = this.page.url();
@@ -534,9 +554,9 @@ export class T {
 export async function currentTotp(): Promise<string[]> {
   const now = Math.floor(Date.now() / 1000);
   const cfg = { secret: TOTP_SECRET, digits: 6, period: 30, algorithm: "SHA1" as const };
-  const a = await generateTotpAt(cfg, now);
-  const b = await generateTotpAt(cfg, now + 30);
-  const c = await generateTotpAt(cfg, now - 30);
+  const a = totpNow(cfg, 0, now);
+  const b = totpNow(cfg, 0, now + 30);
+  const c = totpNow(cfg, 0, now - 30);
   return [a.code, b.code, c.code];
 }
 

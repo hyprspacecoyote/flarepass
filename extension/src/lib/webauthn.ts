@@ -1,5 +1,5 @@
-import { parse as parseDomain } from "tldts";
-import { base64ToBytes, bytesToBase64, randomBytes } from "./crypto.js";
+import { base64ToBytes, bytesToBase64, randomBytes } from "./core.js";
+export { isValidRpIdForOrigin } from "./core.js";
 import type { PasskeyRecord } from "./types.js";
 
 /** Minimal CTAP2 canonical CBOR helpers (guaranteed tag-free, minimal integer/length encoding). */
@@ -79,41 +79,6 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
 export function base64UrlToBytes(b64url: string): Uint8Array {
   const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64url.length % 4)) % 4);
   return base64ToBytes(padded);
-}
-
-/**
- * Validates that `rpId` is a valid registrable domain (or exact match for localhost/IP)
- * and a valid suffix of `originHostname` per WebAuthn §5.1.3.
- * Canonicalizes via URL to enforce punycode normalization and reject malformed/leading-dot hostnames.
- */
-export function isValidRpIdForOrigin(rpId: string, originHostname: string): boolean {
-  if (!rpId || !originHostname) return false;
-  if (/[\s/?#@\\:\0-\x1f]/.test(rpId) || rpId.startsWith(".") || rpId.endsWith("..")) {
-    return false;
-  }
-  let rp: string;
-  let host: string;
-  try {
-    rp = new URL(`https://${rpId}`).hostname.toLowerCase().replace(/\.+$/, "");
-    host = new URL(`https://${originHostname}`).hostname.toLowerCase().replace(/\.+$/, "");
-  } catch {
-    return false;
-  }
-  if (!rp || !host || rp.startsWith(".") || host.startsWith(".")) return false;
-
-  const hostInfo = parseDomain(host, { allowPrivateDomains: true });
-  if (host === "localhost" || hostInfo.isIp) {
-    return rp === host;
-  }
-
-  const rpInfo = parseDomain(rp, { allowPrivateDomains: true });
-  // Reject bare public suffixes (both ICANN like "co.uk" and private like "github.io").
-  if (!rpInfo.domain || (rpInfo.isPrivate && rp === rpInfo.publicSuffix)) {
-    return false;
-  }
-
-  if (rp === host) return true;
-  return host.endsWith(`.${rp}`);
 }
 
 /** Converts WebCrypto IEEE P1363 raw (r || s) 64-byte ECDSA signature to ASN.1 DER for WebAuthn. */

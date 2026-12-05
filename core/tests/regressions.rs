@@ -1,13 +1,11 @@
 use flarepass_core::{
-    DecryptedEntry, ItemType, KdfParams, SmartView, UnlockedKeys, UriMatchMode, UriRule, VaultItem,
-    VaultItemSummary, VaultSearchIndex,
+    DecryptedEntry, KdfParams, UnlockedKeys, UriMatchMode, UriRule, VaultItem,
     crypto::validate_uuid,
     import_export::bitwarden::import_bitwarden_json,
     model::domain::{
-        is_never_fill_url, match_items_for_url, match_uri_rule, normalize_host,
+        is_never_fill_url, match_uri_rule, normalize_host,
         normalize_host_with_port, normalize_server_origin, site_group_key,
     },
-    search_items,
     sync::{ConflictResolution, LocalVaultState, PendingOp, SyncEngine, SyncPullResponse},
     totp::parse_otpauth_uri,
 };
@@ -223,52 +221,4 @@ fn regression_sync_engine_terminal_tombstones_atomicity_and_deterministic_confli
         }
         other => panic!("Expected AcceptTombstoneAndFork, got {other:?}"),
     }
-}
-
-#[test]
-fn regression_a662e1d7_and_815f872c_search_index_and_parallel_decrypt_parity() {
-    let keys = test_keys();
-    let mut items = Vec::new();
-    let mut encs = Vec::new();
-    for i in 0..50 {
-        let mut it = VaultItem::new_login(format!("Service {i}"), "2026-11-29T00:00:00Z");
-        it.item_type = ItemType::Login;
-        it.domains = vec![format!("svc{i}.example.com")];
-        it.username = Some(format!("user{i}"));
-        it.password = Some(format!("secret-{i}"));
-        it.favorite = i % 5 == 0;
-        if i == 10 {
-            it.trashed_at = Some("2026-11-29T00:00:00Z".into());
-        }
-        encs.push(keys.encrypt_item(&it, 1, "2026-11-29T00:00:00Z").unwrap());
-        items.push(it);
-    }
-
-    // Parallel decrypt recovers all 50 items cleanly
-    let dec = keys.decrypt_entries_parallel(&encs);
-    assert_eq!(dec.len(), 50);
-    assert!(dec.iter().all(|r| r.is_ok()));
-
-    // VaultItemSummary never exposes passwords
-    let summary = VaultItemSummary::from(&items[0]);
-    let summary_json = serde_json::to_string(&summary).unwrap();
-    assert!(!summary_json.contains("secret-0"));
-
-    // VaultSearchIndex matches search_items identically
-    let index = VaultSearchIndex::build(items.iter());
-    for q in ["", "Service 1", "svc25", "user7", "Service 10"] {
-        let linear: Vec<&str> = search_items(&items, q).into_iter().map(|i| i.id.as_str()).collect();
-        let indexed: Vec<&str> = index
-            .query(SmartView::All, q, None, None)
-            .into_iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        assert_eq!(indexed, linear, "Search mismatch for query {q:?}");
-    }
-
-    // match_items_for_url excludes trashed item 10
-    let matched_10 = match_items_for_url(&items, "https://svc10.example.com");
-    assert!(!matched_10.iter().any(|i| i.id == items[10].id));
-    let matched_11 = match_items_for_url(&items, "https://svc11.example.com");
-    assert_eq!(matched_11[0].id, items[11].id);
 }

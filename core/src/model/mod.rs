@@ -386,39 +386,80 @@ impl From<&VaultItem> for VaultItemSummary {
     }
 }
 
+/// `String.prototype.trim` semantics (JS whitespace + line terminators, including U+FEFF),
+/// so values imported here match what browsers and spreadsheets consider blank.
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+                | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        )
+    })
+}
+
+/// The key titles sort by: lower case without accents, so "Écoute" sorts with the E's.
+pub fn title_sort_key(title: &str) -> String {
+    let lower = title.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
+        .normalize(&lower)
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .collect()
+}
+
 /// Fast in-memory search over non-trashed vault items by title, domain, URI, username, or tag.
 pub fn search_items<'a>(items: &'a [VaultItem], query: &str) -> Vec<&'a VaultItem> {
-    let q = query.trim().to_ascii_lowercase();
+    search_items_with_trashed(items, query, false)
+}
+
+/// [`search_items`], optionally including trashed items (the Trash view searches those).
+pub fn search_items_with_trashed<'a>(
+    items: impl IntoIterator<Item = &'a VaultItem>,
+    query: &str,
+    include_trashed: bool,
+) -> Vec<&'a VaultItem> {
+    search_items_ranked(items, query, include_trashed, |i| i.last_used_at.clone())
+}
+
+/// [`search_items_with_trashed`], ranking recent use by `last_used` (the session adds the uses
+/// recorded on the device to the item's own `last_used_at`).
+pub fn search_items_ranked<'a>(
+    items: impl IntoIterator<Item = &'a VaultItem>,
+    query: &str,
+    include_trashed: bool,
+    last_used: impl Fn(&VaultItem) -> Option<String>,
+) -> Vec<&'a VaultItem> {
+    let q = js_trim(query).to_lowercase();
     if q.is_empty() {
-        let mut all: Vec<&'a VaultItem> = items.iter().filter(|i| !i.is_trashed()).collect();
-        all.sort_by(|a, b| {
-            b.favorite
-                .cmp(&a.favorite)
-                .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-        });
+        let mut all: Vec<&'a VaultItem> = items.into_iter().filter(|i| include_trashed || !i.is_trashed()).collect();
+        // Stable: equal keys keep the callers' (id) order.
+        all.sort_by_cached_key(|i| (std::cmp::Reverse(i.favorite), std::cmp::Reverse(last_used(i)), title_sort_key(&i.title)));
         return all;
     }
 
     let mut scored: Vec<(u8, &'a VaultItem)> = items
-        .iter()
-        .filter(|i| !i.is_trashed())
+        .into_iter()
+        .filter(|i| include_trashed || !i.is_trashed())
         .filter_map(|item| {
-            let title_lc = item.title.to_ascii_lowercase();
+            let title_lc = item.title.to_lowercase();
             let score = if title_lc == q {
                 4
             } else if title_lc.starts_with(&q) {
                 3
             } else if title_lc.contains(&q)
-                || item.domains.iter().any(|d| d.to_ascii_lowercase().contains(&q))
-                || item.uris.iter().any(|u| u.uri.to_ascii_lowercase().contains(&q))
+                || item.domains.iter().any(|d| d.to_lowercase().contains(&q))
+                || item.uris.iter().any(|u| u.uri.to_lowercase().contains(&q))
             {
                 2
             } else if item
                 .username
                 .as_deref()
-                .is_some_and(|u| u.to_ascii_lowercase().contains(&q))
-                || item.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                .is_some_and(|u| u.to_lowercase().contains(&q))
+                || item.tags.iter().any(|t| t.to_lowercase().contains(&q))
             {
                 1
             } else {
@@ -428,11 +469,8 @@ pub fn search_items<'a>(items: &'a [VaultItem], query: &str) -> Vec<&'a VaultIte
         })
         .collect();
 
-    scored.sort_by(|(sa, a), (sb, b)| {
-        sb.cmp(sa)
-            .then_with(|| b.preferred_for_domain.cmp(&a.preferred_for_domain))
-            .then_with(|| b.favorite.cmp(&a.favorite))
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    scored.sort_by_cached_key(|(score, i)| {
+        (std::cmp::Reverse(*score), std::cmp::Reverse(i.preferred_for_domain), std::cmp::Reverse(i.favorite), title_sort_key(&i.title))
     });
     scored.into_iter().map(|(_, i)| i).collect()
 }

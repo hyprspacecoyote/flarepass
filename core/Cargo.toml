@@ -10,6 +10,8 @@ crate-type = ["rlib"]
 [features]
 default = []
 wasm = ["getrandom/js", "uuid/js"]
+# The autofill invariant as executable properties (tests and the fuzzer only).
+spec = []
 
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
@@ -17,6 +19,8 @@ base64 = "0.22"
 getrandom = "0.2"
 hkdf = "0.12"
 hmac = "0.12"
+# Already linked through `url` (IDNA); used to sort titles without their accents.
+icu_normalizer = "2"
 psl = "2.1"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
@@ -35,3 +39,7 @@ argon2 = { version = "0.5", features = ["zeroize"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 argon2-kdf = "1.5"
 rayon = "1.10"
+
+[dev-dependencies]
+proptest = "1.12"
+flarepass-core = { path = ".", features = ["spec"] }
