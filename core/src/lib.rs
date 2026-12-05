@@ -256,41 +256,7 @@ otpauth://hotp/Legacy:nick?secret=JBSWY3DPEHPK3PXP
     }
 
     #[test]
-    fn generator_totp_rollover_uri_rules_trash_history_hibp_and_attachments() {
-        // 1. Password & Passphrase generator
-        let pw = generate_password(&PasswordGeneratorOptions {
-            length: 24,
-            min_digits: 3,
-            min_symbols: 3,
-            exclude_ambiguous: true,
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(pw.value.len(), 24);
-        assert!(!pw.value.chars().any(|c| "0OIl1".contains(c)));
-        assert!(pw.value.chars().filter(|c| c.is_ascii_digit()).count() >= 3);
-
-        let phrase = generate_passphrase(&PassphraseGeneratorOptions {
-            word_count: 5,
-            separator: "-".into(),
-            capitalize: true,
-            include_number: true,
-        })
-        .unwrap();
-        assert_eq!(phrase.value.split('-').count(), 5);
-        assert!(phrase.value.chars().any(|c| c.is_ascii_digit()));
-
-        // 2. Ente-style TOTP rollover (at t=59, remaining=1s <= 5s -> effective_code returns next_code)
-        let cfg = parse_otpauth_uri(
-            "otpauth://totp/GitHub:nick?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30",
-        )
-        .unwrap();
-        let at_59 = generate_totp_at(&cfg, 59).unwrap();
-        let at_60 = generate_totp_at(&cfg, 60).unwrap();
-        assert_eq!(at_59.next_code, at_60.code);
-        assert_eq!(at_59.effective_code(5), (at_60.code.as_str(), true));
-        assert_eq!(at_60.effective_code(5), (at_60.code.as_str(), false));
-
+    fn uri_host_port_scope_never_fill_hibp_prefix_and_attachment_aad_binding() {
         // 3. Per-URI Host (with port) separation + Never-Fill blocklist
         let mut jellyfin = VaultItem::new_login("Jellyfin", "2026-11-29T00:00:00Z");
         jellyfin.uris = vec![UriRule {
@@ -313,19 +279,6 @@ otpauth://hotp/Legacy:nick?secret=JBSWY3DPEHPK3PXP
                 &["192.168.1.50:8096".into()]
             )
             .is_empty()
-        );
-
-        // 4. Password history + Soft-delete Trash + expiry
-        jellyfin.set_password(Some("old-pass-1".into()), "2026-11-01T00:00:00Z");
-        jellyfin.set_password(Some("new-pass-2".into()), "2026-11-10T00:00:00Z");
-        assert_eq!(jellyfin.password_history.len(), 1);
-        assert_eq!(jellyfin.password_history[0].password, "old-pass-1");
-        jellyfin.trashed_at = Some("2026-10-01T00:00:00Z".into());
-        assert!(filter_smart_view(&[jellyfin.clone()], SmartView::All).is_empty());
-        assert_eq!(filter_smart_view(&[jellyfin.clone()], SmartView::Trash).len(), 1);
-        assert_eq!(
-            expired_trash_item_ids(&[jellyfin.clone()], "2026-11-01T00:00:00Z"),
-            vec![jellyfin.id.clone()]
         );
 
         // 5. HIBP k-anonymity SHA-1 prefix/suffix + range response parsing

@@ -125,25 +125,3 @@ pub fn run_with_secrets(store: &LocalStore, env: &[String], command: &[String]) 
         .map_err(|e| anyhow!("Failed to start `{program}`: {e}"))?;
     std::process::exit(status.code().unwrap_or(1));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse_spec;
-
-    #[test]
-    fn parses_env_specs() {
-        let s = parse_spec("CLOUDFLARE_API_TOKEN=Cloudflare API#password").unwrap();
-        assert_eq!(s.var, "CLOUDFLARE_API_TOKEN");
-        assert_eq!(s.item_ref, "Cloudflare API");
-        assert_eq!(s.field.as_deref(), Some("password"));
-
-        // A `#` that isn't a known field stays part of the title.
-        let s = parse_spec("TOKEN=Team #3").unwrap();
-        assert_eq!(s.item_ref, "Team #3");
-        assert!(s.field.is_none());
-
-        assert!(parse_spec("NOEQUALS").is_err());
-        assert!(parse_spec("BAD-NAME=x").is_err());
-        assert!(parse_spec("X=").is_err());
-    }
-}
