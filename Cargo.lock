@@ -1536,7 +1536,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "flarepass-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "flarepass-desktop"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "flarepass-ffi"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "flarepass-core",
  "uniffi",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "flarepass-mcp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "flarepass-wasm"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "flarepass-core",
  "wasm-bindgen",
